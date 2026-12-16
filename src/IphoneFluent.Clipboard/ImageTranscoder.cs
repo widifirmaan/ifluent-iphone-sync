@@ -27,6 +27,28 @@ public static class ImageTranscoder
         return await TranscodeToAppleFormatsAsync(ras).ConfigureAwait(false);
     }
 
+    public static bool IsPngSignature(ReadOnlySpan<byte> bytes) =>
+        bytes.Length >= 8 &&
+        bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
+        bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A;
+
+    public static async Task<byte[]?> TryTranscodeToJpegAsync(byte[] sourceBytes)
+    {
+        try
+        {
+            using var src = new InMemoryRandomAccessStream();
+            await src.WriteAsync(sourceBytes.AsBuffer());
+            src.Seek(0);
+            var decoder = await BitmapDecoder.CreateAsync(src);
+            using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
+            return await EncodeAsync(bitmap, BitmapEncoder.JpegEncoderId).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static async Task<byte[]?> TryTranscodeToPngAsync(byte[] sourceBytes)
     {
         try

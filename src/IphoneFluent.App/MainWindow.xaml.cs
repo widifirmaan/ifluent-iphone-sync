@@ -40,12 +40,11 @@ public sealed partial class MainWindow : Window
 
     private readonly Queue<(string Message, IphoneControllerService.InfoBarSeverityKind Kind)> _alertQueue = new();
     private readonly SemaphoreSlim _dialogGate = new(1, 1);
+    private readonly TrackpadScrollPlanner _scrollPlanner = new();
+    private DispatcherTimer? _scrollPumpTimer;
+    private int _reanchorVerifyBudget;
     private bool _swapChainAttached;
     private bool _pointerDown;
-    private bool _wheelInProgress;
-    private int _wheelAccumDelta;
-    private long _wheelAccumTick;
-    private long _wheelInertiaCooldownUntilTick;
     private string? _pendingBannerActionUrl;
     private bool _currentAlertIsConnectionNotice;
     private bool _closingStarted;
@@ -111,6 +110,7 @@ public sealed partial class MainWindow : Window
         Controller.VideoSizeChanged += size =>
         {
             _landscapeMode = size.Width > size.Height;
+            _reanchorVerifyBudget = 2;
             FitWindowToVideoAspect();
             RefreshUiFromController();
         };
@@ -125,6 +125,7 @@ public sealed partial class MainWindow : Window
             {
                 bool hadPointer = _pointerDown;
                 _pointerDown = false;
+                CancelActiveTrackpadScroll(sendRelease: false);
                 try { TouchOverlay.ReleasePointerCaptures(); } catch { }
                 _ = Controller.ReleaseAllInputAsync(releaseTouch: hadPointer || Controller.IsConnected);
             }
@@ -330,8 +331,8 @@ public sealed partial class MainWindow : Window
         }
 
         float scale = Math.Max(1.0f, MirrorSwapChainPanel.CompositionScaleX);
-        uint pw = (uint)Math.Max(16, Math.Round(w * scale));
-        uint ph = (uint)Math.Max(16, Math.Round(h * scale));
+        uint pw = (uint)Math.Max(16, Math.Ceiling(w * scale));
+        uint ph = (uint)Math.Max(16, Math.Ceiling(h * scale));
 
         nint panelPtr = ((IWinRTObject)MirrorSwapChainPanel).NativeObject.ThisPtr;
         Controller.Presenter.AttachPanel(panelPtr, pw, ph, scale);
@@ -347,9 +348,27 @@ public sealed partial class MainWindow : Window
         }
 
         float scale = Math.Max(1.0f, MirrorSwapChainPanel.CompositionScaleX);
-        uint pw = (uint)Math.Max(16, Math.Round(e.NewSize.Width * scale));
-        uint ph = (uint)Math.Max(16, Math.Round(e.NewSize.Height * scale));
+        uint pw = (uint)Math.Max(16, Math.Ceiling(e.NewSize.Width * scale));
+        uint ph = (uint)Math.Max(16, Math.Ceiling(e.NewSize.Height * scale));
         Controller.Presenter.Resize(pw, ph, scale);
+
+        if (_reanchorVerifyBudget > 0 && MirrorPage.Visibility == Visibility.Visible && e.NewSize.Height >= 64)
+        {
+            var (vw, vh) = Controller.Presenter.CurrentVideoSize;
+            if (vw > 0 && vh > 0)
+            {
+                double expectedW = ph * ((double)vw / vh);
+                if (Math.Abs((double)pw - expectedW) > 2.0)
+                {
+                    _reanchorVerifyBudget--;
+                    DispatcherQueue.TryEnqueue(AnchorWindowRightFullHeight);
+                }
+                else
+                {
+                    _reanchorVerifyBudget = 0;
+                }
+            }
+        }
     }
 
     private void MirrorSwapChainPanel_CompositionScaleChanged(SwapChainPanel sender, object args)
@@ -361,8 +380,8 @@ public sealed partial class MainWindow : Window
         }
 
         float scale = Math.Max(1.0f, sender.CompositionScaleX);
-        uint pw = (uint)Math.Max(16, Math.Round(sender.ActualWidth * scale));
-        uint ph = (uint)Math.Max(16, Math.Round(sender.ActualHeight * scale));
+        uint pw = (uint)Math.Max(16, Math.Ceiling(sender.ActualWidth * scale));
+        uint ph = (uint)Math.Max(16, Math.Ceiling(sender.ActualHeight * scale));
         Controller.Presenter.Resize(pw, ph, scale);
     }
 
@@ -376,14 +395,35 @@ public sealed partial class MainWindow : Window
         MirrorEmptyOverlay.Visibility = (streamReady || CenterAlertOverlay.Visibility == Visibility.Visible)
             ? Visibility.Collapsed
             : Visibility.Visible;
-        bool lockedOverlay = streamReady && Controller.IsIphoneLocked;
+        bool lockedOverlay = streamReady && (Controller.IsIphoneLocked || Controller.IsUnlocking);
         bool blurVisible = !streamReady || lockedOverlay;
         MirrorBlurScrim.Visibility = blurVisible ? Visibility.Visible : Visibility.Collapsed;
         LockedPrivacyBadge.Visibility = lockedOverlay ? Visibility.Visible : Visibility.Collapsed;
+        if (Controller.IsUnlocking)
+        {
+            LockedPrivacyTitleText.Text = "Unlocking iPhone...";
+            LockedPrivacySubtitleText.Text = "Waking screen and entering saved passcode.";
+        }
+        else if (lockedOverlay)
+        {
+            LockedPrivacyTitleText.Text = "iPhone Locked";
+            LockedPrivacySubtitleText.Text = "Screen blurred for privacy. Click Unlock below to resume.";
+        }
         Controller.Presenter.SetPrivacyBlur(blurVisible);
 
-        DevicesEmptyText.Visibility = Controller.SavedDevices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        DevicesListView.Visibility = Controller.SavedDevices.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        var primaryDevice = Controller.SavedDevices.FirstOrDefault();
+        bool hasPairedDevice = primaryDevice is not null;
+        SessionPairedPanel.Visibility = hasPairedDevice ? Visibility.Visible : Visibility.Collapsed;
+        SessionPairedActionsGrid.Visibility = hasPairedDevice ? Visibility.Visible : Visibility.Collapsed;
+        SessionEmptyText.Visibility = hasPairedDevice ? Visibility.Collapsed : Visibility.Visible;
+        if (primaryDevice is not null)
+        {
+            SessionModelEndpointText.Text = $"{primaryDevice.Model} • {primaryDevice.WifiEndpoint} • {primaryDevice.TailscaleEndpoint}";
+            SessionPinStatusText.Text = primaryDevice.PinStatus;
+            SessionUdidText.Text = primaryDevice.Udid;
+            BtnSessionEditPin.Tag = primaryDevice.Udid;
+            BtnSessionForget.Tag = primaryDevice.Udid;
+        }
         bool busy = !streamReady && (connected || phase is ConnectionPhase.UsbDetected
             or ConnectionPhase.WaitingForTrust
             or ConnectionPhase.ProvisioningWifiAndDdi
@@ -424,6 +464,16 @@ public sealed partial class MainWindow : Window
         OverlayProgressBar.IsIndeterminate = phase is ConnectionPhase.SearchingWifi or ConnectionPhase.WaitingForTrust or ConnectionPhase.ConnectedUsb or ConnectionPhase.ConnectedWifi;
         OverlayProgressBar.Value = Controller.ProgressPercent;
 
+        bool transferVisible = Controller.IsClipboardTransferActive && connected;
+        ClipboardTransferOverlay.Visibility = transferVisible ? Visibility.Visible : Visibility.Collapsed;
+        if (transferVisible)
+        {
+            ClipboardTransferTitleText.Text = Controller.ClipboardTransferTitle;
+            ClipboardTransferDetailText.Text = Controller.ClipboardTransferDetail;
+            ClipboardTransferPercentText.Text = $"{Controller.ClipboardTransferPercent:F0}%";
+            ClipboardTransferProgressBar.Value = Controller.ClipboardTransferPercent;
+        }
+
         bool hasSavedWifi = Controller.SavedDevices.Any(d => d.HasRemotePairing);
         OverlayConnectWifiBtn.Visibility = (!connected && !busy && phase != ConnectionPhase.WaitingForUsbUnplug && hasSavedWifi)
             ? Visibility.Visible
@@ -434,7 +484,7 @@ public sealed partial class MainWindow : Window
         RailDisconnectBtn.IsEnabled = connected || busy || phase == ConnectionPhase.WaitingForUsbUnplug;
 
         // Bottom icon bar state
-        bool iconEnabled = connected;
+        bool iconEnabled = connected && !Controller.IsUnlocking;
         BtnRotateToggle.IsEnabled = iconEnabled;
         BtnMuteToggle.IsEnabled = iconEnabled;
         BtnHomeBar.IsEnabled = iconEnabled;
@@ -443,7 +493,7 @@ public sealed partial class MainWindow : Window
         MuteIcon.Glyph = Controller.IsIphoneSilent ? "\uE74F" : "\uE767";
         ToolTipService.SetToolTip(BtnMuteToggle, Controller.IsIphoneSilent ? "Unmute iPhone" : "Mute iPhone");
         LockIcon.Glyph = Controller.IsIphoneLocked ? "\uE785" : "\uE72E";
-        ToolTipService.SetToolTip(BtnLockToggle, Controller.IsIphoneLocked ? "Unlock screen" : "Lock screen");
+        ToolTipService.SetToolTip(BtnLockToggle, Controller.IsIphoneLocked ? "Unlock iPhone (Auto-PIN)" : "Lock screen");
         ToolTipService.SetToolTip(BtnRotateToggle, Controller.IsLandscape
             ? "Rotate to portrait"
             : "Rotate to landscape");
@@ -706,6 +756,7 @@ public sealed partial class MainWindow : Window
     {
         if (args.IsSettingsSelected)
         {
+            CancelActiveTrackpadScroll();
             MirrorPage.Visibility = Visibility.Collapsed;
             NotificationsPage.Visibility = Visibility.Collapsed;
             SettingsPage.Visibility = Visibility.Visible;
@@ -718,9 +769,19 @@ public sealed partial class MainWindow : Window
         SetTailscalePollActive(false);
         if (args.SelectedItemContainer is NavigationViewItem item && item.Tag is string tag)
         {
-            MirrorPage.Visibility = tag == "mirror" ? Visibility.Visible : Visibility.Collapsed;
+            bool showMirror = tag == "mirror";
+            if (!showMirror)
+            {
+                CancelActiveTrackpadScroll();
+            }
+            MirrorPage.Visibility = showMirror ? Visibility.Visible : Visibility.Collapsed;
             NotificationsPage.Visibility = tag == "notifications" ? Visibility.Visible : Visibility.Collapsed;
             SettingsPage.Visibility = Visibility.Collapsed;
+            if (showMirror && Controller.Presenter.CurrentVideoSize.Width > 0)
+            {
+                _reanchorVerifyBudget = 2;
+                FitWindowToVideoAspect();
+            }
         }
     }
 
@@ -767,10 +828,12 @@ public sealed partial class MainWindow : Window
     private void TouchOverlay_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
         TouchOverlay.Focus(FocusState.Pointer);
-        if (!Controller.IsConnected)
+        if (!Controller.IsConnected || Controller.IsIphoneLocked || Controller.IsUnlocking)
         {
             return;
         }
+
+        CancelActiveTrackpadScroll();
 
         var pt = e.GetCurrentPoint(TouchOverlay);
         if (!pt.Properties.IsLeftButtonPressed && e.Pointer.PointerDeviceType == PointerDeviceType.Mouse)
@@ -843,10 +906,10 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void TouchOverlay_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    private void TouchOverlay_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
         e.Handled = true;
-        if (!Controller.IsConnected || _wheelInProgress || _pointerDown)
+        if (!Controller.IsConnected || _pointerDown || Controller.IsIphoneLocked || Controller.IsUnlocking)
         {
             return;
         }
@@ -863,42 +926,54 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        long now = Environment.TickCount64;
-        if (now < _wheelInertiaCooldownUntilTick && Math.Abs(delta) < 90)
+        if (TryMapPointerToNormalized(pt, out double nx, out _))
         {
-            return;
+            _scrollPlanner.AddWheelDelta(delta, nx, Environment.TickCount64);
+            EnsureScrollPumpRunning();
         }
+    }
 
-        if (now - _wheelAccumTick > 95 || (_wheelAccumDelta != 0 && Math.Sign(delta) != Math.Sign(_wheelAccumDelta)))
+    private void EnsureScrollPumpRunning()
+    {
+        if (_scrollPumpTimer is null)
         {
-            _wheelAccumDelta = 0;
-        }
-        _wheelAccumTick = now;
-        _wheelAccumDelta += delta;
-        if (Math.Abs(_wheelAccumDelta) < 40)
-        {
-            return;
-        }
-
-        int deltaToRun = _wheelAccumDelta;
-        _wheelAccumDelta = 0;
-        _wheelInProgress = true;
-        try
-        {
-            if (TryMapPointerToNormalized(pt, out double nx, out _))
+            _scrollPumpTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+            _scrollPumpTimer.Tick += (_, _) =>
             {
-                double safeNx = Math.Clamp(nx, 0.28, 0.72);
-                double travel = Math.Clamp(Math.Abs(deltaToRun) / 120.0 * 0.14, 0.08, 0.24);
-                double y1 = deltaToRun > 0 ? 0.30 : 0.72;
-                double y2 = Math.Clamp(y1 + (deltaToRun > 0 ? travel : -travel), 0.24, 0.78);
-                await Controller.SwipeNormalizedAsync(safeNx, y1, safeNx, y2);
-            }
+                if (_closingStarted || !Controller.IsConnected || _pointerDown || Controller.IsIphoneLocked || Controller.IsUnlocking)
+                {
+                    CancelActiveTrackpadScroll();
+                    return;
+                }
+
+                var cmd = _scrollPlanner.Step(Environment.TickCount64);
+                if (cmd.Kind != ScrollActionKind.None)
+                {
+                    _ = Controller.ExecuteScrollCommandAsync(cmd);
+                    if (cmd.Kind == ScrollActionKind.BrakeAndRelease)
+                    {
+                        _scrollPumpTimer.Stop();
+                    }
+                }
+                else if (!_scrollPlanner.IsActive)
+                {
+                    _scrollPumpTimer.Stop();
+                }
+            };
         }
-        finally
+        if (!_scrollPumpTimer.IsEnabled)
         {
-            _wheelAccumDelta = 0;
-            _wheelInertiaCooldownUntilTick = Environment.TickCount64 + 140;
-            _wheelInProgress = false;
+            _scrollPumpTimer.Start();
+        }
+    }
+
+    private void CancelActiveTrackpadScroll(bool sendRelease = true)
+    {
+        _scrollPumpTimer?.Stop();
+        var cancelCmd = _scrollPlanner.CancelActive();
+        if (sendRelease && cancelCmd is { } cmd)
+        {
+            _ = Controller.ExecuteScrollCommandAsync(cmd);
         }
     }
 
@@ -1329,6 +1404,7 @@ public sealed partial class MainWindow : Window
 
         _closingStarted = true;
         SetTailscalePollActive(false);
+        CancelActiveTrackpadScroll(sendRelease: false);
         RailDisconnectBtn.IsEnabled = false;
         Controller.StateChanged -= RefreshUiFromController;
         Controller.PreferencesChanged -= LoadTailscalePreferencesToUi;
@@ -1354,6 +1430,7 @@ public sealed partial class MainWindow : Window
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
         SetTailscalePollActive(false);
+        CancelActiveTrackpadScroll(sendRelease: false);
         UninstallEndSessionHook();
         if (_allowImmediateClose || _closingStarted)
         {

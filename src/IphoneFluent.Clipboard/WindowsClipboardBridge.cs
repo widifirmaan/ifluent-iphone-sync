@@ -13,7 +13,7 @@ namespace IphoneFluent.Clipboard;
 public abstract record PcClipboardPayload
 {
     public sealed record Text(string Value, bool IsWebLink = false) : PcClipboardPayload;
-    public sealed record Image(EncodedImageSet Formats, string? SuggestedName = null) : PcClipboardPayload;
+    public sealed record Image(byte[] PngBytes, string? SuggestedName = null) : PcClipboardPayload;
     public sealed record SingleFile(
         string FileName,
         string Uti,
@@ -40,14 +40,23 @@ public sealed class WindowsClipboardBridge
     private static readonly uint CfPng = RegisterClipboardFormatW("PNG");
 
     private readonly Func<Func<Task>, Task> _runOnUiAsync;
-    private long _suppressChangedUntilTickMs;
+    private readonly Func<uint> _sequenceProvider;
+    private int _selfWriteInProgress;
+    private long _selfWrittenSeq = -1;
+    private long _selfWriteCompletedAtMs;
     private nint _clipboardHwnd;
     private bool _win32ListenerRegistered;
     private volatile bool _stopped;
 
     public WindowsClipboardBridge(Func<Func<Task>, Task> runOnUiAsync)
+        : this(runOnUiAsync, GetClipboardSequenceNumber)
+    {
+    }
+
+    internal WindowsClipboardBridge(Func<Func<Task>, Task> runOnUiAsync, Func<uint> sequenceProvider)
     {
         _runOnUiAsync = runOnUiAsync;
+        _sequenceProvider = sequenceProvider;
     }
 
     public event Action? LocalClipboardChanged;
@@ -69,7 +78,7 @@ public sealed class WindowsClipboardBridge
 
     public void NotifyWindowClipboardUpdate()
     {
-        if (_stopped || Environment.TickCount64 <= Interlocked.Read(ref _suppressChangedUntilTickMs))
+        if (IsSuppressedSelfEvent())
         {
             return;
         }
@@ -226,6 +235,18 @@ public sealed class WindowsClipboardBridge
                             return;
                         }
 
+                        if (view.Contains(StandardDataFormats.WebLink))
+                        {
+                            var uri = await view.GetWebLinkAsync();
+                            if (uri is not null &&
+                                (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                            {
+                                capturedText = uri.ToString();
+                                isWebLink = true;
+                                return;
+                            }
+                        }
+
                         if (view.Contains(StandardDataFormats.Text))
                         {
                             string txt = await view.GetTextAsync();
@@ -234,16 +255,6 @@ public sealed class WindowsClipboardBridge
                                 capturedText = txt;
                             }
                             return;
-                        }
-
-                        if (view.Contains(StandardDataFormats.WebLink))
-                        {
-                            var uri = await view.GetWebLinkAsync();
-                            if (uri is not null)
-                            {
-                                capturedText = uri.ToString();
-                                isWebLink = true;
-                            }
                         }
                     }
                     catch
@@ -298,13 +309,19 @@ public sealed class WindowsClipboardBridge
         byte[]? imgSourceBytes = rawPngBytes is { Length: > 0 } ? rawPngBytes : rawBitmapStreamBytes;
         if (imgSourceBytes is { Length: > 0 })
         {
-            var encoded = await ImageTranscoder.TranscodeBytesToAppleFormatsAsync(imgSourceBytes).ConfigureAwait(false);
+            byte[] pngBytes = rawPngBytes is { Length: > 0 } && ImageTranscoder.IsPngSignature(rawPngBytes)
+                ? rawPngBytes
+                : await ImageTranscoder.TranscodeToPngAsync(imgSourceBytes).ConfigureAwait(false);
             string? suggestedName = NormalizeBitmapTitle(bitmapTitle);
-            return new PcClipboardPayload.Image(encoded, suggestedName);
+            return new PcClipboardPayload.Image(pngBytes, suggestedName);
         }
 
         if (!string.IsNullOrEmpty(capturedText))
         {
+            if (!isWebLink && TryNormalizeHttpWebLink(capturedText, out string webUrl))
+            {
+                return new PcClipboardPayload.Text(webUrl, IsWebLink: true);
+            }
             return new PcClipboardPayload.Text(capturedText, isWebLink);
         }
 
@@ -354,7 +371,10 @@ public sealed class WindowsClipboardBridge
                                 filePath = candidate;
                             }
                         }
-                        return true;
+                        if (filePath is not null || rejectedReason is not null)
+                        {
+                            return true;
+                        }
                     }
                     if (count > 1)
                     {
@@ -502,98 +522,132 @@ public sealed class WindowsClipboardBridge
         return cleaned;
     }
 
+    internal static bool TryNormalizeHttpWebLink(string rawText, out string url)
+    {
+        url = string.Empty;
+        string trimmed = rawText.Trim();
+        if (trimmed.Length == 0 || trimmed.Any(char.IsWhiteSpace))
+        {
+            return false;
+        }
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        {
+            url = trimmed;
+            return true;
+        }
+        return false;
+    }
+
     public async Task SetTextAsync(string text)
     {
-        SuppressSelfChangeWindow(1200);
-        if (await TryWriteWin32WithRetryAsync(() => WriteWin32TextLocked(text)).ConfigureAwait(false))
+        BeginSelfWrite();
+        try
         {
-            return;
-        }
-
-        await ExecuteClipboardWriteWithRetryAsync(() =>
-        {
-            SuppressSelfChangeWindow(1200);
-            var pkg = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
-            pkg.SetText(text);
-            if (Uri.TryCreate(text.Trim(), UriKind.Absolute, out var uri) &&
-                (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+            if (await TryWriteWin32WithRetryAsync(() => WriteWin32TextLocked(text)).ConfigureAwait(false))
             {
-                pkg.SetWebLink(uri);
+                return;
             }
-            WinClipboard.SetContent(pkg);
-            try { WinClipboard.Flush(); } catch { }
-            return Task.CompletedTask;
-        }).ConfigureAwait(false);
+
+            await ExecuteClipboardWriteWithRetryAsync(() =>
+            {
+                var pkg = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
+                pkg.SetText(text);
+                if (TryNormalizeHttpWebLink(text, out string webUrl) && Uri.TryCreate(webUrl, UriKind.Absolute, out var uri))
+                {
+                    pkg.SetWebLink(uri);
+                }
+                WinClipboard.SetContent(pkg);
+                try { WinClipboard.Flush(); } catch { }
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            EndSelfWrite();
+        }
     }
 
     public async Task SetBitmapAsync(byte[] pngBytes)
     {
-        SuppressSelfChangeWindow(1500);
-        if (await TryWriteWin32WithRetryAsync(() => WriteWin32PngLocked(pngBytes, clearFirst: true)).ConfigureAwait(false))
+        BeginSelfWrite();
+        try
         {
-            return;
+            if (await TryWriteWin32WithRetryAsync(() => WriteWin32PngLocked(pngBytes, clearFirst: true)).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            await ExecuteClipboardWriteWithRetryAsync(async () =>
+            {
+                var ras = new InMemoryRandomAccessStream();
+                await ras.WriteAsync(pngBytes.AsBuffer());
+                ras.Seek(0);
+
+                var pkg = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
+                pkg.SetBitmap(RandomAccessStreamReference.CreateFromStream(ras));
+                WinClipboard.SetContent(pkg);
+            }).ConfigureAwait(false);
         }
-
-        await ExecuteClipboardWriteWithRetryAsync(async () =>
+        finally
         {
-            SuppressSelfChangeWindow(1500);
-            var ras = new InMemoryRandomAccessStream();
-            await ras.WriteAsync(pngBytes.AsBuffer());
-            ras.Seek(0);
-
-            var pkg = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
-            pkg.SetBitmap(RandomAccessStreamReference.CreateFromStream(ras));
-            WinClipboard.SetContent(pkg);
-        }).ConfigureAwait(false);
+            EndSelfWrite();
+        }
     }
 
     public async Task SetFileAsync(string localFilePath, byte[]? optionalPreviewPngBytes = null)
     {
         if (!File.Exists(localFilePath)) return;
-        SuppressSelfChangeWindow(1500);
-
-        bool winRtOk = false;
-        await _runOnUiAsync(async () =>
+        BeginSelfWrite();
+        try
         {
-            try
+            bool winRtOk = false;
+            await _runOnUiAsync(async () =>
             {
-                var file = await StorageFile.GetFileFromPathAsync(localFilePath);
-                var pkg = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
-                pkg.SetStorageItems([file], readOnly: true);
+                try
+                {
+                    var file = await StorageFile.GetFileFromPathAsync(localFilePath);
+                    var pkg = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
+                    pkg.SetStorageItems([file], readOnly: true);
 
+                    if (optionalPreviewPngBytes is { Length: > 0 })
+                    {
+                        var ras = new InMemoryRandomAccessStream();
+                        await ras.WriteAsync(optionalPreviewPngBytes.AsBuffer());
+                        ras.Seek(0);
+                        pkg.SetBitmap(RandomAccessStreamReference.CreateFromStream(ras));
+                    }
+
+                    WinClipboard.SetContent(pkg);
+                    winRtOk = true;
+                }
+                catch
+                {
+                    winRtOk = false;
+                }
+            }).ConfigureAwait(false);
+
+            if (winRtOk)
+            {
+                return;
+            }
+
+            // Background fallback when WinRT Clipboard.SetContent fails due to unfocused desktop window.
+            await TryWriteWin32WithRetryAsync(() =>
+            {
+                if (!EmptyClipboard()) return false;
+                if (!WriteWin32HdropLocked(localFilePath)) return false;
                 if (optionalPreviewPngBytes is { Length: > 0 })
                 {
-                    var ras = new InMemoryRandomAccessStream();
-                    await ras.WriteAsync(optionalPreviewPngBytes.AsBuffer());
-                    ras.Seek(0);
-                    pkg.SetBitmap(RandomAccessStreamReference.CreateFromStream(ras));
+                    WriteWin32PngLocked(optionalPreviewPngBytes, clearFirst: false);
                 }
-
-                WinClipboard.SetContent(pkg);
-                winRtOk = true;
-            }
-            catch
-            {
-                winRtOk = false;
-            }
-        }).ConfigureAwait(false);
-
-        if (winRtOk)
-        {
-            return;
+                return true;
+            }).ConfigureAwait(false);
         }
-
-        // Background fallback when WinRT Clipboard.SetContent fails due to unfocused desktop window.
-        await TryWriteWin32WithRetryAsync(() =>
+        finally
         {
-            if (!EmptyClipboard()) return false;
-            if (!WriteWin32HdropLocked(localFilePath)) return false;
-            if (optionalPreviewPngBytes is { Length: > 0 })
-            {
-                WriteWin32PngLocked(optionalPreviewPngBytes, clearFirst: false);
-            }
-            return true;
-        }).ConfigureAwait(false);
+            EndSelfWrite();
+        }
     }
 
     private async Task<bool> TryWriteWin32WithRetryAsync(Func<bool> writeUnderLock)
@@ -748,19 +802,63 @@ public sealed class WindowsClipboardBridge
         }
     }
 
-    private void SuppressSelfChangeWindow(int durationMs)
+    internal void BeginSelfWrite()
     {
-        Interlocked.Exchange(ref _suppressChangedUntilTickMs, Environment.TickCount64 + durationMs);
+        Interlocked.Increment(ref _selfWriteInProgress);
+    }
+
+    internal void EndSelfWrite()
+    {
+        uint seq = _sequenceProvider();
+        Interlocked.Exchange(ref _selfWrittenSeq, seq > 0 ? seq : -1);
+        Interlocked.Exchange(ref _selfWriteCompletedAtMs, Environment.TickCount64);
+        Interlocked.Decrement(ref _selfWriteInProgress);
+    }
+
+    internal bool IsSuppressedSelfEvent()
+    {
+        if (_stopped)
+        {
+            return true;
+        }
+        if (Volatile.Read(ref _selfWriteInProgress) > 0)
+        {
+            return true;
+        }
+
+        uint currentSeq = _sequenceProvider();
+        long recordedSeq = Interlocked.Read(ref _selfWrittenSeq);
+        long elapsedMs = Environment.TickCount64 - Interlocked.Read(ref _selfWriteCompletedAtMs);
+        if (currentSeq > 0)
+        {
+            if (recordedSeq > 0)
+            {
+                if (currentSeq == (uint)recordedSeq && elapsedMs <= 5000)
+                {
+                    return true;
+                }
+                if (currentSeq != (uint)recordedSeq)
+                {
+                    Interlocked.CompareExchange(ref _selfWrittenSeq, -1, recordedSeq);
+                }
+            }
+            return false;
+        }
+
+        return elapsedMs >= 0 && elapsedMs <= 800 && Interlocked.Read(ref _selfWriteCompletedAtMs) > 0;
     }
 
     private void OnClipboardContentChanged(object? sender, object e)
     {
-        if (_stopped || Environment.TickCount64 <= Interlocked.Read(ref _suppressChangedUntilTickMs))
+        if (IsSuppressedSelfEvent())
         {
             return;
         }
         LocalClipboardChanged?.Invoke();
     }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetClipboardSequenceNumber();
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool AddClipboardFormatListener(nint hwnd);

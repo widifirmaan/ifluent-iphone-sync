@@ -70,17 +70,52 @@ public sealed class D3D11VideoPresenter : IDisposable
     private ID3D11VideoProcessorOutputView? _outputView;
     private ID3D11Texture2D? _cpuNv12Texture;
     private ID3D11Texture2D? _lastRenderedTexture;
+    private ID3D11Texture2D? _lastNonBlackTexture;
     private ID3D11Texture2D? _captureStagingTexture;
     private ID3D11Texture2D? _blurredTinyTexture;
+    private ID3D11Texture2D? _lumaProbeRt;
+    private readonly ID3D11Texture2D?[] _lumaProbeStaging = new ID3D11Texture2D?[2];
+    private ID3D11VideoProcessorEnumerator? _lumaProbeEnum;
+    private ID3D11VideoProcessor? _lumaProbeVp;
+    private uint _lumaProbeInW;
+    private uint _lumaProbeInH;
+    private int _lumaProbeWriteIdx;
+    private int _lumaProbeLastWrittenIdx;
+    private bool _lumaProbePendingRead;
+    private long _lumaProbePendingTickMs;
+    private ID3D11Texture2D? _edgeRightRt;
+    private ID3D11Texture2D? _edgeRightStaging;
+    private ID3D11Texture2D? _edgeBottomRt;
+    private ID3D11Texture2D? _edgeBottomStaging;
+    private const long LockProbeIntervalMs = 1000;
     private bool _privacyBlurred;
+    private bool _externalBlackScreenLocked;
+    private long _blackRunStartTickMs;
+    private long _lastLockProbeTickMs;
+    private int _consecutiveBlackFrames;
+    private int _consecutiveNonBlackFrames;
+    private long _suppressExternalLockDetectUntilTickMs;
+    private long _suppressExternalLockClearUntilTickMs;
     private uint _lastRenderedWidth;
     private uint _lastRenderedHeight;
+    private uint _lastNonBlackWidth;
+    private uint _lastNonBlackHeight;
     private uint _stagingWidth;
     private uint _stagingHeight;
     private uint _vpInputWidth;
     private uint _vpInputHeight;
     private uint _vpOutputWidth;
     private uint _vpOutputHeight;
+
+    // Auto trailing edge padding detection (removes iOS VideoToolbox right/bottom alignment bars)
+    private uint _edgeBaseWidth;
+    private uint _edgeBaseHeight;
+    private uint _observedMaxRight;
+    private uint _observedMaxBottom;
+    private uint _autoTrimRight;
+    private uint _autoTrimBottom;
+    private int _edgeConfirmFrames;
+    private int _edgeScanCounter;
 
     // Active MediaFoundation decoder state
     private IMFTransform? _decoder;
@@ -157,6 +192,10 @@ public sealed class D3D11VideoPresenter : IDisposable
             _lastRenderedTexture = null;
             _lastRenderedWidth = 0;
             _lastRenderedHeight = 0;
+            _lastNonBlackTexture?.Dispose();
+            _lastNonBlackTexture = null;
+            _lastNonBlackWidth = 0;
+            _lastNonBlackHeight = 0;
             var eff = GetEffectiveDisplaySizeLocked();
             if (eff.Width > 0 && eff.Height > 0)
             {
@@ -348,6 +387,97 @@ public sealed class D3D11VideoPresenter : IDisposable
     }
 
     public event EventHandler<(uint Width, uint Height)>? FrameSizeChanged;
+    public event Action<bool>? ExternalLockStateChanged;
+
+    public bool IsExternalBlackScreenLocked
+    {
+        get { lock (_sync) return _externalBlackScreenLocked; }
+    }
+
+    /// <summary>
+    /// Suppresses external lock/unlock transitions during explicit controller Lock/Unlock commands
+    /// so fade-to-black transitions don't bounce the lock indicator.
+    /// </summary>
+    public void SuppressExternalLockTransitions(int suppressDetectMs = 0, int suppressClearMs = 0)
+    {
+        long now = Environment.TickCount64;
+        lock (_sync)
+        {
+            if (suppressDetectMs > 0)
+            {
+                _suppressExternalLockDetectUntilTickMs = Math.Max(_suppressExternalLockDetectUntilTickMs, now + suppressDetectMs);
+            }
+            if (suppressClearMs > 0)
+            {
+                _suppressExternalLockClearUntilTickMs = Math.Max(_suppressExternalLockClearUntilTickMs, now + suppressClearMs);
+            }
+        }
+    }
+
+    public void ResetExternalLockState()
+    {
+        lock (_sync)
+        {
+            _externalBlackScreenLocked = false;
+            _blackRunStartTickMs = 0;
+            _lastLockProbeTickMs = 0;
+            _consecutiveBlackFrames = 0;
+            _consecutiveNonBlackFrames = 0;
+            _lumaProbePendingRead = false;
+        }
+    }
+
+    private bool IsLockProbeDueLocked(long now) =>
+        _lastLockProbeTickMs == 0 || now - _lastLockProbeTickMs >= LockProbeIntervalMs;
+
+    /// <summary>
+    /// Evaluates any completed GPU black-screen probe or elapsed black-screen grace window even when
+    /// iOS pauses further RTP frames immediately after sending a black lock frame (1 Hz cadence).
+    /// </summary>
+    public void PollBlackScreenCheck()
+    {
+        bool? lockChange = null;
+        long now = Environment.TickCount64;
+        lock (_sync)
+        {
+            if (_disposed || _swapChain is null || _framesPresented == 0)
+            {
+                return;
+            }
+
+            if (_lumaProbePendingRead && now - _lumaProbePendingTickMs >= 160)
+            {
+                var stg = _lumaProbeStaging[_lumaProbeLastWrittenIdx];
+                _lumaProbePendingRead = false;
+                if (stg is not null && TryReadBgraProbeIsBlackLocked(stg, ProbeW, ProbeH, out bool isBlack, out _))
+                {
+                    if (!isBlack && _lastRenderedTexture is not null)
+                    {
+                        PromoteLastRenderedToNonBlackLocked();
+                    }
+                    EvaluateBlackScreenStateLocked(isBlack, _lumaProbePendingTickMs, out lockChange);
+                }
+            }
+
+            if (!lockChange.HasValue &&
+                _blackRunStartTickMs > 0 &&
+                !_externalBlackScreenLocked &&
+                now >= _suppressExternalLockDetectUntilTickMs &&
+                now - _blackRunStartTickMs >= 850)
+            {
+                _externalBlackScreenLocked = true;
+                _privacyBlurred = true;
+                CaptureBlurredSnapshotLocked();
+                RenderBlurredSwapChainLocked();
+                lockChange = true;
+            }
+        }
+
+        if (lockChange.HasValue)
+        {
+            ExternalLockStateChanged?.Invoke(lockChange.Value);
+        }
+    }
 
     public VideoPresenterStats GetStats()
     {
@@ -475,6 +605,24 @@ public sealed class D3D11VideoPresenter : IDisposable
             {
                 RenderBlurredSwapChainLocked();
             }
+            else if (_framesPresented > 0 &&
+                     (_lastNonBlackTexture ?? _lastRenderedTexture) is { } snap &&
+                     _device is not null &&
+                     _videoDevice is not null &&
+                     _videoContext is not null)
+            {
+                try
+                {
+                    using ID3D11Texture2D backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
+                    if (BlitBgraTextureScaled(_device, _videoDevice, _videoContext, snap, backBuffer))
+                    {
+                        _swapChain.Present(0, PresentFlags.None);
+                    }
+                }
+                catch
+                {
+                }
+            }
         }
     }
 
@@ -541,6 +689,20 @@ public sealed class D3D11VideoPresenter : IDisposable
             _manualRotationDegrees = 0;
             _framesDecoded = 0;
             _framesPresented = 0;
+            _edgeBaseWidth = 0;
+            _edgeBaseHeight = 0;
+            _observedMaxRight = 0;
+            _observedMaxBottom = 0;
+            _autoTrimRight = 0;
+            _autoTrimBottom = 0;
+            _edgeConfirmFrames = 0;
+            _edgeScanCounter = 0;
+            _externalBlackScreenLocked = false;
+            _blackRunStartTickMs = 0;
+            _lastLockProbeTickMs = 0;
+            _consecutiveBlackFrames = 0;
+            _consecutiveNonBlackFrames = 0;
+            _lumaProbePendingRead = false;
         }
     }
 
@@ -562,6 +724,7 @@ public sealed class D3D11VideoPresenter : IDisposable
         }
 
         (uint Width, uint Height)? notifySize = null;
+        bool? notifyExternalLock = null;
         bool presentedAny = false;
 
         lock (_sync)
@@ -595,16 +758,20 @@ public sealed class D3D11VideoPresenter : IDisposable
             catch (SharpGenException ex) when (ex.ResultCode == MfResultCode.Notaccepting)
             {
                 // Drain pending output frames first, then retry input once.
-                presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize);
+                presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize, ref notifyExternalLock);
                 _decoder!.ProcessInput(0, inputSample, 0);
             }
 
-            presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize);
+            presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize, ref notifyExternalLock);
         }
 
         if (notifySize.HasValue)
         {
             FrameSizeChanged?.Invoke(this, notifySize.Value);
+        }
+        if (notifyExternalLock.HasValue)
+        {
+            ExternalLockStateChanged?.Invoke(notifyExternalLock.Value);
         }
 
         return presentedAny;
@@ -614,7 +781,8 @@ public sealed class D3D11VideoPresenter : IDisposable
         uint codedWidth,
         uint codedHeight,
         VideoCropRect crop,
-        ref (uint Width, uint Height)? notifySize)
+        ref (uint Width, uint Height)? notifySize,
+        ref bool? notifyExternalLock)
     {
         bool presentedAny = false;
 
@@ -667,7 +835,7 @@ public sealed class D3D11VideoPresenter : IDisposable
                 }
 
                 _framesDecoded++;
-                if (RenderSampleLocked(decodedSample, codedWidth, codedHeight, crop, ref notifySize))
+                if (RenderSampleLocked(decodedSample, codedWidth, codedHeight, crop, ref notifySize, ref notifyExternalLock))
                 {
                     presentedAny = true;
                 }
@@ -699,7 +867,8 @@ public sealed class D3D11VideoPresenter : IDisposable
         uint codedWidth,
         uint codedHeight,
         VideoCropRect crop,
-        ref (uint Width, uint Height)? notifySize)
+        ref (uint Width, uint Height)? notifySize,
+        ref bool? notifyExternalLock)
     {
         if (sample.BufferCount == 0)
         {
@@ -711,6 +880,12 @@ public sealed class D3D11VideoPresenter : IDisposable
         ID3D11Texture2D? texture = null;
         bool disposeTextureAfter = false;
         uint subresourceIndex = 0;
+        bool hasSwAnalysis = false;
+        bool swIsBlack = false;
+        byte swPeakY = 0;
+        int swContentRight = 0;
+        int swContentBottom = 0;
+        long now = Environment.TickCount64;
 
         try
         {
@@ -724,12 +899,27 @@ public sealed class D3D11VideoPresenter : IDisposable
             }
             catch
             {
-                if (_privacyBlurred && _activeWidth > 0 && _activeHeight > 0)
+                if (_privacyBlurred && _activeWidth > 0 && _activeHeight > 0 && !_externalBlackScreenLocked)
                 {
                     return false;
                 }
-                // Software MFT fallback: lock CPU NV12 buffer and upload to dynamic staging texture.
-                texture = UploadSoftwareNv12ToTextureLocked(buffer, codedWidth, codedHeight);
+                // Software MFT fallback: inspect CPU NV12 at most once per 1000 ms (or initial 6 edge-calibration frames).
+                bool runSwProbe = IsLockProbeDueLocked(now) || _edgeConfirmFrames < 6;
+                texture = UploadSoftwareNv12ToTextureLocked(
+                    buffer,
+                    codedWidth,
+                    codedHeight,
+                    crop,
+                    runSwProbe,
+                    out hasSwAnalysis,
+                    out swIsBlack,
+                    out swPeakY,
+                    out swContentRight,
+                    out swContentBottom);
+                if (runSwProbe && hasSwAnalysis)
+                {
+                    _lastLockProbeTickMs = now;
+                }
                 disposeTextureAfter = false;
                 subresourceIndex = 0;
             }
@@ -745,8 +935,89 @@ public sealed class D3D11VideoPresenter : IDisposable
 
             int activeLeft = Math.Clamp(crop.Left, 0, (int)srcW - 2);
             int activeTop = Math.Clamp(crop.Top, 0, (int)srcH - 2);
-            int activeRight = Math.Clamp((int)srcW - crop.Right, activeLeft + 2, (int)srcW);
-            int activeBottom = Math.Clamp((int)srcH - crop.Bottom, activeTop + 2, (int)srcH);
+            int baseRight = Math.Clamp((int)srcW - crop.Right, activeLeft + 2, (int)srcW);
+            int baseBottom = Math.Clamp((int)srcH - crop.Bottom, activeTop + 2, (int)srcH);
+            uint baseW = (uint)(baseRight - activeLeft);
+            uint baseH = (uint)(baseBottom - activeTop);
+            if (_edgeBaseWidth != baseW || _edgeBaseHeight != baseH)
+            {
+                _edgeBaseWidth = baseW;
+                _edgeBaseHeight = baseH;
+                _observedMaxRight = 0;
+                _observedMaxBottom = 0;
+                _autoTrimRight = 0;
+                _autoTrimBottom = 0;
+                _edgeConfirmFrames = 0;
+                _edgeScanCounter = 0;
+            }
+
+            // On Software MFT, we already inspected CPU NV12 directly without GPU copies.
+            if (hasSwAnalysis)
+            {
+                if (!swIsBlack && swPeakY >= 45)
+                {
+                    UpdateTrailingEdgePaddingLocked(baseW, baseH, swContentRight - activeLeft, swContentBottom - activeTop);
+                }
+                EvaluateBlackScreenStateLocked(swIsBlack, now, out bool? swLockChange);
+                if (swLockChange.HasValue)
+                {
+                    notifyExternalLock = swLockChange;
+                }
+                if (swIsBlack)
+                {
+                    uint swEffW = (uint)Math.Max(2, (int)baseW - (int)_autoTrimRight);
+                    uint swEffH = (uint)Math.Max(2, (int)baseH - (int)_autoTrimBottom);
+                    if (_manualRotationDegrees is 90 or 270) (swEffW, swEffH) = (swEffH, swEffW);
+                    if (_activeWidth == 0 || _activeHeight == 0)
+                    {
+                        _activeWidth = (uint)Math.Max(2, (int)baseW - (int)_autoTrimRight);
+                        _activeHeight = (uint)Math.Max(2, (int)baseH - (int)_autoTrimBottom);
+                        notifySize = (swEffW, swEffH);
+                    }
+                    return false;
+                }
+            }
+            else if (_lumaProbePendingRead && now - _lumaProbePendingTickMs >= 32)
+            {
+                var prevStg = _lumaProbeStaging[_lumaProbeLastWrittenIdx];
+                _lumaProbePendingRead = false;
+                if (prevStg is not null && TryReadBgraProbeIsBlackLocked(prevStg, ProbeW, ProbeH, out bool prevIsBlack, out _))
+                {
+                    if (!prevIsBlack && _lastRenderedTexture is not null)
+                    {
+                        PromoteLastRenderedToNonBlackLocked();
+                    }
+                    EvaluateBlackScreenStateLocked(prevIsBlack, _lumaProbePendingTickMs, out bool? hwLockChange);
+                    if (hwLockChange.HasValue)
+                    {
+                        notifyExternalLock = hwLockChange;
+                    }
+                }
+            }
+
+            if (!hasSwAnalysis &&
+                !_privacyBlurred &&
+                _videoDevice is not null &&
+                _videoContext is not null &&
+                _consecutiveBlackFrames == 0 &&
+                ShouldRunTrailingEdgeScanLocked())
+            {
+                if (ProbeHwTrailingEdgePaddingLocked(
+                        texture,
+                        subresourceIndex,
+                        activeLeft,
+                        activeTop,
+                        baseRight,
+                        baseBottom,
+                        out int hwContentRelRight,
+                        out int hwContentRelBottom))
+                {
+                    UpdateTrailingEdgePaddingLocked(baseW, baseH, hwContentRelRight, hwContentRelBottom);
+                }
+            }
+
+            int activeRight = Math.Clamp(baseRight - (int)_autoTrimRight, activeLeft + 2, baseRight);
+            int activeBottom = Math.Clamp(baseBottom - (int)_autoTrimBottom, activeTop + 2, baseBottom);
 
             uint displayW = (uint)(activeRight - activeLeft);
             uint displayH = (uint)(activeBottom - activeTop);
@@ -762,6 +1033,13 @@ public sealed class D3D11VideoPresenter : IDisposable
 
             if (_privacyBlurred || _swapChain is null || _videoDevice is null || _videoContext is null)
             {
+                // Queue at most 1 HW probe per second when privacy-blurred to detect manual unlock on iPhone.
+                if (!hasSwAnalysis && _privacyBlurred && _framesDecoded > 0 && !_lumaProbePendingRead && IsLockProbeDueLocked(now) &&
+                    _swapChain is not null && _videoDevice is not null && _videoContext is not null)
+                {
+                    _lastLockProbeTickMs = now;
+                    QueueHwBlackProbeFromNv12Locked(texture, subresourceIndex, activeLeft, activeTop, activeRight, activeBottom, now);
+                }
                 return false;
             }
 
@@ -783,10 +1061,10 @@ public sealed class D3D11VideoPresenter : IDisposable
             };
 
             _videoDevice.CreateVideoProcessorInputView(texture, _vpEnumerator, inViewDesc, out ID3D11VideoProcessorInputView inputView);
+            RawRect dstRect = ComputeAspectFitRect(effW, effH, _panelWidth, _panelHeight);
             using (inputView)
             {
                 var srcRect = new RawRect(activeLeft, activeTop, activeRight, activeBottom);
-                RawRect dstRect = ComputeAspectFitRect(effW, effH, _panelWidth, _panelHeight);
                 var targetRect = new RawRect(0, 0, (int)_panelWidth, (int)_panelHeight);
 
                 var vpRot = _manualRotationDegrees switch
@@ -838,12 +1116,29 @@ public sealed class D3D11VideoPresenter : IDisposable
                 _videoContext.VideoProcessorBlt(_videoProcessor, _outputView, 0, 1, new[] { stream });
             }
 
+            if (!hasSwAnalysis && !_lumaProbePendingRead && IsLockProbeDueLocked(now))
+            {
+                _lastLockProbeTickMs = now;
+                using ID3D11Texture2D probeBack = _swapChain.GetBuffer<ID3D11Texture2D>(0);
+                QueueHwBlackProbeFromBackbufferLocked(probeBack, dstRect, now);
+            }
+
+            // Avoid presenting a dark lock-transition repeat frame onto the visible swapchain once black frames started.
+            if (!hasSwAnalysis && _consecutiveBlackFrames > 0)
+            {
+                return false;
+            }
+
             // Snapshot the active backbuffer BEFORE Present() rotates the FlipSequential swapchain.
             EnsureLastRenderedTextureLocked(_panelWidth, _panelHeight);
             if (_lastRenderedTexture is not null && _context is not null)
             {
                 using ID3D11Texture2D curBack = _swapChain.GetBuffer<ID3D11Texture2D>(0);
                 _context.CopyResource(_lastRenderedTexture, curBack);
+                if (hasSwAnalysis)
+                {
+                    PromoteLastRenderedToNonBlackLocked();
+                }
             }
 
             _swapChain.Present(0, PresentFlags.None);
@@ -859,8 +1154,24 @@ public sealed class D3D11VideoPresenter : IDisposable
         }
     }
 
-    private ID3D11Texture2D? UploadSoftwareNv12ToTextureLocked(IMFMediaBuffer buffer, uint width, uint height)
+    private ID3D11Texture2D? UploadSoftwareNv12ToTextureLocked(
+        IMFMediaBuffer buffer,
+        uint width,
+        uint height,
+        VideoCropRect crop,
+        bool runAnalysis,
+        out bool analyzed,
+        out bool isBlack,
+        out byte peakY,
+        out int contentRight,
+        out int contentBottom)
     {
+        analyzed = false;
+        isBlack = false;
+        peakY = 0;
+        contentRight = (int)width;
+        contentBottom = (int)height;
+
         if (_device is null || _context is null)
         {
             return null;
@@ -869,38 +1180,65 @@ public sealed class D3D11VideoPresenter : IDisposable
         uint texW = Math.Max(width, 16u);
         uint texH = Math.Max(height, 16u);
 
-        if (_cpuNv12Texture is null ||
-            _cpuNv12Texture.Description.Width != texW ||
-            _cpuNv12Texture.Description.Height != texH)
-        {
-            _cpuNv12Texture?.Dispose();
-            var texDesc = new Texture2DDescription(
-                Format.NV12,
-                texW,
-                texH,
-                mipLevels: 1,
-                arraySize: 1,
-                bindFlags: BindFlags.Decoder,
-                usage: ResourceUsage.Dynamic,
-                cpuAccessFlags: CpuAccessFlags.Write,
-                sampleCount: 1,
-                sampleQuality: 0,
-                miscFlags: ResourceOptionFlags.None);
-            try
-            {
-                _cpuNv12Texture = _device.CreateTexture2D(texDesc);
-            }
-            catch
-            {
-                texDesc.BindFlags = BindFlags.ShaderResource;
-                _cpuNv12Texture = _device.CreateTexture2D(texDesc);
-            }
-        }
-
         buffer.Lock(out nint srcPtr, out _, out int currentLen);
+        int srcStride = _nv12Stride > 0 ? _nv12Stride : (int)texW;
         try
         {
-            int srcStride = _nv12Stride > 0 ? _nv12Stride : (int)texW;
+            if (runAnalysis)
+            {
+                unsafe
+                {
+                    var lumaSpan = new ReadOnlySpan<byte>((void*)srcPtr, Math.Max(0, currentLen));
+                    var analysis = AnalyzeNv12LumaSpan(
+                        lumaSpan,
+                        (int)texW,
+                        (int)texH,
+                        srcStride,
+                        crop.Left,
+                        crop.Top,
+                        Math.Clamp((int)texW - crop.Right, 2, (int)texW),
+                        Math.Clamp((int)texH - crop.Bottom, 2, (int)texH));
+                    analyzed = analysis.Valid;
+                    isBlack = analysis.IsUniformBlack;
+                    peakY = analysis.PeakY;
+                    contentRight = analysis.ContentRight;
+                    contentBottom = analysis.ContentBottom;
+                }
+
+                if (analyzed && isBlack)
+                {
+                    return _cpuNv12Texture;
+                }
+            }
+
+            if (_cpuNv12Texture is null ||
+                _cpuNv12Texture.Description.Width != texW ||
+                _cpuNv12Texture.Description.Height != texH)
+            {
+                _cpuNv12Texture?.Dispose();
+                var texDesc = new Texture2DDescription(
+                    Format.NV12,
+                    texW,
+                    texH,
+                    mipLevels: 1,
+                    arraySize: 1,
+                    bindFlags: BindFlags.Decoder,
+                    usage: ResourceUsage.Dynamic,
+                    cpuAccessFlags: CpuAccessFlags.Write,
+                    sampleCount: 1,
+                    sampleQuality: 0,
+                    miscFlags: ResourceOptionFlags.None);
+                try
+                {
+                    _cpuNv12Texture = _device.CreateTexture2D(texDesc);
+                }
+                catch
+                {
+                    texDesc.BindFlags = BindFlags.ShaderResource;
+                    _cpuNv12Texture = _device.CreateTexture2D(texDesc);
+                }
+            }
+
             MappedSubresource mapped = _context.Map(_cpuNv12Texture, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
             try
             {
@@ -1348,6 +1686,11 @@ public sealed class D3D11VideoPresenter : IDisposable
             fitW = Math.Max(1, (int)Math.Round(dstH * srcAspect));
         }
 
+        if (Math.Abs(fitW - (int)dstW) <= 2 && Math.Abs(fitH - (int)dstH) <= 2)
+        {
+            return new RawRect(0, 0, (int)dstW, (int)dstH);
+        }
+
         int left = ((int)dstW - fitW) / 2;
         int top = ((int)dstH - fitH) / 2;
         return new RawRect(left, top, left + fitW, top + fitH);
@@ -1472,17 +1815,29 @@ public sealed class D3D11VideoPresenter : IDisposable
         _captureStagingTexture = null;
         _stagingWidth = 0;
         _stagingHeight = 0;
+        _lastNonBlackTexture?.Dispose();
+        _lastNonBlackTexture = null;
+        _lastNonBlackWidth = 0;
+        _lastNonBlackHeight = 0;
+        _lumaProbeVp?.Dispose();
+        _lumaProbeVp = null;
+        _lumaProbeEnum?.Dispose();
+        _lumaProbeEnum = null;
+        _lumaProbeInW = 0;
+        _lumaProbeInH = 0;
+        _lumaProbePendingRead = false;
     }
 
     private void CaptureBlurredSnapshotLocked()
     {
-        if (_lastRenderedTexture is null || _device is null || _context is null || _videoDevice is null || _videoContext is null)
+        var source = _lastNonBlackTexture ?? _lastRenderedTexture;
+        if (source is null || _device is null || _context is null || _videoDevice is null || _videoContext is null)
         {
             return;
         }
 
         _blurredTinyTexture?.Dispose();
-        _blurredTinyTexture = CreateDownsampledBlurTexture(_device, _context, _videoDevice, _videoContext, _lastRenderedTexture);
+        _blurredTinyTexture = CreateDownsampledBlurTexture(_device, _context, _videoDevice, _videoContext, source);
     }
 
     private void RenderBlurredSwapChainLocked()
@@ -1659,7 +2014,8 @@ public sealed class D3D11VideoPresenter : IDisposable
         ID3D11VideoDevice videoDevice,
         ID3D11VideoContext videoContext,
         ID3D11Texture2D source,
-        ID3D11Texture2D destination)
+        ID3D11Texture2D destination,
+        RawRect? customSourceRect = null)
     {
         try
         {
@@ -1696,7 +2052,7 @@ public sealed class D3D11VideoPresenter : IDisposable
                     using (inView)
                     using (outView)
                     {
-                        var srcRect = new RawRect(0, 0, (int)sDesc.Width, (int)sDesc.Height);
+                        var srcRect = customSourceRect ?? new RawRect(0, 0, (int)sDesc.Width, (int)sDesc.Height);
                         var dstRect = new RawRect(0, 0, (int)dDesc.Width, (int)dDesc.Height);
                         videoContext.VideoProcessorSetStreamFrameFormat(vp, 0, VideoFrameFormat.Progressive);
                         videoContext.VideoProcessorSetStreamColorSpace(vp, 0, new VideoProcessorColorSpace { Nominal_Range = 2u });
@@ -1715,6 +2071,650 @@ public sealed class D3D11VideoPresenter : IDisposable
         catch
         {
             return false;
+        }
+    }
+
+    private const uint ProbeW = 64;
+    private const uint ProbeH = 128;
+    private const int MaxAutoTrimRightPx = 48;
+    private const int MaxAutoTrimBottomPx = 64;
+
+    internal readonly record struct Nv12FrameAnalysis(
+        bool Valid,
+        bool IsUniformBlack,
+        byte PeakY,
+        int ContentRight,
+        int ContentBottom);
+
+    internal static Nv12FrameAnalysis AnalyzeNv12LumaSpan(
+        ReadOnlySpan<byte> nv12,
+        int texWidth,
+        int texHeight,
+        int stride,
+        int activeLeft,
+        int activeTop,
+        int activeRight,
+        int activeBottom)
+    {
+        if (stride <= 0 || activeRight - activeLeft < 16 || activeBottom - activeTop < 16)
+        {
+            return default;
+        }
+        long required = (long)(activeBottom - 1) * stride + activeRight;
+        if (nv12.Length < required)
+        {
+            return default;
+        }
+
+        int w = activeRight - activeLeft;
+        int h = activeBottom - activeTop;
+        byte peakY = 0;
+        long sumY = 0;
+        int brightSamples = 0;
+        int totalSparseSamples = 0;
+        int vecLen = Vector<byte>.Count;
+        var vecMax = Vector<byte>.Zero;
+        int stepY = h > 600 ? 2 : 1;
+
+        for (int y = activeTop; y < activeBottom; y += stepY)
+        {
+            var rowSpan = nv12.Slice(y * stride + activeLeft, w);
+            int x = 0;
+            if (Vector.IsHardwareAccelerated && w >= vecLen)
+            {
+                for (; x <= w - vecLen; x += vecLen)
+                {
+                    var v = new Vector<byte>(rowSpan.Slice(x, vecLen));
+                    vecMax = Vector.Max(vecMax, v);
+                }
+            }
+            for (; x < w; x++)
+            {
+                if (rowSpan[x] > peakY) peakY = rowSpan[x];
+            }
+
+            // Compute coarse mean/bright histogram on 16 horizontal taps
+            int rowBase = y * stride;
+            for (int c = 0; c < 16; c++)
+            {
+                byte luma = nv12[rowBase + activeLeft + (c * (w - 1)) / 15];
+                if (luma > 28) brightSamples++;
+                sumY += luma;
+                totalSparseSamples++;
+            }
+        }
+
+        if (Vector.IsHardwareAccelerated)
+        {
+            for (int k = 0; k < vecLen; k++)
+            {
+                if (vecMax[k] > peakY) peakY = vecMax[k];
+            }
+        }
+
+        double meanY = totalSparseSamples > 0 ? (double)sumY / totalSparseSamples : 0.0;
+        bool isBlack = peakY <= 24 && meanY <= 20.0 && brightSamples == 0;
+        if (isBlack)
+        {
+            return new Nv12FrameAnalysis(true, true, peakY, activeRight, activeBottom);
+        }
+
+        // Scan trailing right and bottom strips inside middle 12%..88% span to ignore rounded OLED corners.
+        int bandR = Math.Min(MaxAutoTrimRightPx, Math.Max(0, w - 16));
+        int yStart = activeTop + h / 8;
+        int yEnd = activeBottom - h / 8;
+        int contentRight = activeRight - bandR;
+        if (bandR > 0 && yEnd > yStart)
+        {
+            const int vSamples = 24;
+            for (int x = activeRight - 1; x >= activeRight - bandR; x--)
+            {
+                bool hasInk = false;
+                for (int s = 0; s < vSamples; s++)
+                {
+                    int y = yStart + (s * (yEnd - yStart)) / Math.Max(1, vSamples - 1);
+                    if (nv12[y * stride + x] > 26)
+                    {
+                        hasInk = true;
+                        break;
+                    }
+                }
+                if (hasInk)
+                {
+                    contentRight = x + 1;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            contentRight = activeRight;
+        }
+
+        int bandB = Math.Min(MaxAutoTrimBottomPx, Math.Max(0, h - 16));
+        int xStart = activeLeft + w / 8;
+        int xEnd = activeRight - w / 8;
+        int contentBottom = activeBottom - bandB;
+        if (bandB > 0 && xEnd > xStart)
+        {
+            const int hSamples = 24;
+            for (int y = activeBottom - 1; y >= activeBottom - bandB; y--)
+            {
+                int rowBase = y * stride;
+                bool hasInk = false;
+                for (int s = 0; s < hSamples; s++)
+                {
+                    int x = xStart + (s * (xEnd - xStart)) / Math.Max(1, hSamples - 1);
+                    if (nv12[rowBase + x] > 26)
+                    {
+                        hasInk = true;
+                        break;
+                    }
+                }
+                if (hasInk)
+                {
+                    contentBottom = y + 1;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            contentBottom = activeBottom;
+        }
+
+        return new Nv12FrameAnalysis(true, false, peakY, contentRight, contentBottom);
+    }
+
+    internal static (bool IsUniformBlack, byte MaxChannel) AnalyzeBgraProbeSpan(
+        ReadOnlySpan<byte> bgra,
+        int width,
+        int height,
+        int rowPitch)
+    {
+        if (width <= 0 || height <= 0 || rowPitch < width * 4 || bgra.Length < (long)(height - 1) * rowPitch + width * 4)
+        {
+            return (false, 255);
+        }
+
+        byte maxChannel = 0;
+        long sumLuma = 0;
+        int nonBlack = 0;
+        for (int r = 0; r < height; r++)
+        {
+            int rowBase = r * rowPitch;
+            for (int c = 0; c < width; c++)
+            {
+                int p = rowBase + c * 4;
+                byte b = bgra[p];
+                byte g = bgra[p + 1];
+                byte rv = bgra[p + 2];
+                byte m = Math.Max(b, Math.Max(g, rv));
+                if (m > maxChannel) maxChannel = m;
+                if (m > 16) nonBlack++;
+                sumLuma += m;
+            }
+        }
+
+        double mean = (double)sumLuma / (width * height);
+        return (maxChannel <= 12 && mean <= 6.0 && nonBlack == 0, maxChannel);
+    }
+
+    private void EvaluateBlackScreenStateLocked(bool isUniformBlack, long now, out bool? externalLockChanged)
+    {
+        externalLockChanged = null;
+        if (isUniformBlack)
+        {
+            _consecutiveNonBlackFrames = 0;
+            _consecutiveBlackFrames++;
+            if (_blackRunStartTickMs == 0)
+            {
+                _blackRunStartTickMs = now;
+            }
+            if (!_externalBlackScreenLocked &&
+                now >= _suppressExternalLockDetectUntilTickMs &&
+                (_consecutiveBlackFrames >= 2 || now - _blackRunStartTickMs >= 850))
+            {
+                _externalBlackScreenLocked = true;
+                _privacyBlurred = true;
+                CaptureBlurredSnapshotLocked();
+                RenderBlurredSwapChainLocked();
+                externalLockChanged = true;
+            }
+        }
+        else
+        {
+            _blackRunStartTickMs = 0;
+            _consecutiveBlackFrames = 0;
+            _consecutiveNonBlackFrames++;
+            if (_externalBlackScreenLocked &&
+                now >= _suppressExternalLockClearUntilTickMs &&
+                _consecutiveNonBlackFrames >= 1)
+            {
+                _externalBlackScreenLocked = false;
+                externalLockChanged = false;
+            }
+        }
+    }
+
+    private bool ShouldRunTrailingEdgeScanLocked()
+    {
+        _edgeScanCounter++;
+        if (_edgeConfirmFrames < 6)
+        {
+            return true;
+        }
+        return (_autoTrimRight > 0 || _autoTrimBottom > 0) && (_edgeScanCounter % 150 == 0);
+    }
+
+    private void UpdateTrailingEdgePaddingLocked(uint baseW, uint baseH, int observedRelRight, int observedRelBottom)
+    {
+        uint relR = (uint)Math.Clamp(observedRelRight, 2, (int)baseW);
+        uint relB = (uint)Math.Clamp(observedRelBottom, 2, (int)baseH);
+        _observedMaxRight = Math.Max(_observedMaxRight, relR);
+        _observedMaxBottom = Math.Max(_observedMaxBottom, relB);
+        _edgeConfirmFrames++;
+
+        uint trimR = baseW - _observedMaxRight;
+        uint trimB = baseH - _observedMaxBottom;
+        if (trimR < 2 || trimR > MaxAutoTrimRightPx) trimR = 0;
+        if (trimB < 2 || trimB > MaxAutoTrimBottomPx) trimB = 0;
+        // Round down even pixels for clean 4:2:0 chroma alignment.
+        trimR &= ~1u;
+        trimB &= ~1u;
+
+        if (_edgeConfirmFrames >= 2 || trimR < _autoTrimRight || trimB < _autoTrimBottom)
+        {
+            _autoTrimRight = trimR;
+            _autoTrimBottom = trimB;
+        }
+    }
+
+    private void PromoteLastRenderedToNonBlackLocked()
+    {
+        if (_device is null || _context is null || _lastRenderedTexture is null || _lastRenderedWidth == 0 || _lastRenderedHeight == 0)
+        {
+            return;
+        }
+        if (_lastNonBlackTexture is null || _lastNonBlackWidth != _lastRenderedWidth || _lastNonBlackHeight != _lastRenderedHeight)
+        {
+            _lastNonBlackTexture?.Dispose();
+            var desc = new Texture2DDescription(
+                Format.B8G8R8A8_UNorm,
+                _lastRenderedWidth,
+                _lastRenderedHeight,
+                mipLevels: 1,
+                arraySize: 1,
+                bindFlags: BindFlags.None,
+                usage: ResourceUsage.Default,
+                cpuAccessFlags: CpuAccessFlags.None,
+                sampleCount: 1,
+                sampleQuality: 0,
+                miscFlags: ResourceOptionFlags.None);
+            _lastNonBlackTexture = _device.CreateTexture2D(desc);
+            _lastNonBlackWidth = _lastRenderedWidth;
+            _lastNonBlackHeight = _lastRenderedHeight;
+        }
+        _context.CopyResource(_lastNonBlackTexture, _lastRenderedTexture);
+    }
+
+    private void EnsureLumaProbeResourcesLocked(uint inputW, uint inputH)
+    {
+        if (_device is null || _videoDevice is null) return;
+        if (_lumaProbeRt is null)
+        {
+            var rtDesc = new Texture2DDescription(
+                Format.B8G8R8A8_UNorm, ProbeW, ProbeH, 1, 1,
+                BindFlags.RenderTarget | BindFlags.ShaderResource, ResourceUsage.Default);
+            _lumaProbeRt = _device.CreateTexture2D(rtDesc);
+            var stgDesc = new Texture2DDescription(
+                Format.B8G8R8A8_UNorm, ProbeW, ProbeH, 1, 1,
+                BindFlags.None, ResourceUsage.Staging, CpuAccessFlags.Read);
+            _lumaProbeStaging[0] = _device.CreateTexture2D(stgDesc);
+            _lumaProbeStaging[1] = _device.CreateTexture2D(stgDesc);
+        }
+
+        if (_lumaProbeVp is null || _lumaProbeEnum is null || _lumaProbeInW != inputW || _lumaProbeInH != inputH)
+        {
+            _lumaProbeVp?.Dispose();
+            _lumaProbeEnum?.Dispose();
+            var content = new VideoProcessorContentDescription
+            {
+                InputFrameFormat = VideoFrameFormat.Progressive,
+                InputWidth = Math.Max(8u, inputW),
+                InputHeight = Math.Max(8u, inputH),
+                OutputWidth = ProbeW,
+                OutputHeight = ProbeH,
+                Usage = VideoUsage.OptimalSpeed,
+            };
+            _videoDevice.CreateVideoProcessorEnumerator(content, out _lumaProbeEnum);
+            _videoDevice.CreateVideoProcessor(_lumaProbeEnum, 0, out _lumaProbeVp);
+            _lumaProbeInW = inputW;
+            _lumaProbeInH = inputH;
+        }
+    }
+
+    private void QueueHwBlackProbeFromBackbufferLocked(ID3D11Texture2D backBuffer, RawRect activeRect, long now)
+    {
+        if (_device is null || _context is null || _videoDevice is null || _videoContext is null) return;
+        try
+        {
+            var desc = backBuffer.Description;
+            EnsureLumaProbeResourcesLocked(desc.Width, desc.Height);
+            if (_lumaProbeRt is null || _lumaProbeVp is null || _lumaProbeEnum is null) return;
+            var inDesc = new VideoProcessorInputViewDescription
+            {
+                ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 },
+            };
+            var outDesc = new VideoProcessorOutputViewDescription
+            {
+                ViewDimension = VideoProcessorOutputViewDimension.Texture2D,
+            };
+            _videoDevice.CreateVideoProcessorInputView(backBuffer, _lumaProbeEnum, inDesc, out var inView);
+            _videoDevice.CreateVideoProcessorOutputView(_lumaProbeRt, _lumaProbeEnum, outDesc, out var outView);
+            using (inView)
+            using (outView)
+            {
+                var dst = new RawRect(0, 0, (int)ProbeW, (int)ProbeH);
+                _videoContext.VideoProcessorSetStreamFrameFormat(_lumaProbeVp, 0, VideoFrameFormat.Progressive);
+                _videoContext.VideoProcessorSetStreamColorSpace(_lumaProbeVp, 0, new VideoProcessorColorSpace { Nominal_Range = 2u });
+                _videoContext.VideoProcessorSetOutputColorSpace(_lumaProbeVp, new VideoProcessorColorSpace { Nominal_Range = 2u });
+                _videoContext.VideoProcessorSetStreamSourceRect(_lumaProbeVp, 0, true, activeRect);
+                _videoContext.VideoProcessorSetStreamDestRect(_lumaProbeVp, 0, true, dst);
+                _videoContext.VideoProcessorSetOutputTargetRect(_lumaProbeVp, true, dst);
+                _videoContext.VideoProcessorBlt(_lumaProbeVp, outView, 0, 1, [new VideoProcessorStream { Enable = true, InputSurface = inView }]);
+            }
+            FinishQueueProbeStagingLocked(now);
+        }
+        catch
+        {
+        }
+    }
+
+    private void QueueHwBlackProbeFromNv12Locked(
+        ID3D11Texture2D nv12Tex,
+        uint subresourceIndex,
+        int left,
+        int top,
+        int right,
+        int bottom,
+        long now)
+    {
+        if (_device is null || _context is null || _videoDevice is null || _videoContext is null) return;
+        if (_lumaProbePendingRead && now - _lumaProbePendingTickMs < LockProbeIntervalMs) return;
+        try
+        {
+            var desc = nv12Tex.Description;
+            EnsureLumaProbeResourcesLocked(desc.Width, desc.Height);
+            if (_lumaProbeRt is null || _lumaProbeVp is null || _lumaProbeEnum is null) return;
+            var inDesc = new VideoProcessorInputViewDescription
+            {
+                ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = subresourceIndex },
+            };
+            var outDesc = new VideoProcessorOutputViewDescription
+            {
+                ViewDimension = VideoProcessorOutputViewDimension.Texture2D,
+            };
+            _videoDevice.CreateVideoProcessorInputView(nv12Tex, _lumaProbeEnum, inDesc, out var inView);
+            _videoDevice.CreateVideoProcessorOutputView(_lumaProbeRt, _lumaProbeEnum, outDesc, out var outView);
+            using (inView)
+            using (outView)
+            {
+                var src = new RawRect(left, top, right, bottom);
+                var dst = new RawRect(0, 0, (int)ProbeW, (int)ProbeH);
+                _videoContext.VideoProcessorSetStreamFrameFormat(_lumaProbeVp, 0, VideoFrameFormat.Progressive);
+                _videoContext.VideoProcessorSetStreamColorSpace(_lumaProbeVp, 0, new VideoProcessorColorSpace { YCbCr_Matrix = 1u, Nominal_Range = 1u });
+                _videoContext.VideoProcessorSetOutputColorSpace(_lumaProbeVp, new VideoProcessorColorSpace { Nominal_Range = 2u });
+                _videoContext.VideoProcessorSetStreamSourceRect(_lumaProbeVp, 0, true, src);
+                _videoContext.VideoProcessorSetStreamDestRect(_lumaProbeVp, 0, true, dst);
+                _videoContext.VideoProcessorSetOutputTargetRect(_lumaProbeVp, true, dst);
+                _videoContext.VideoProcessorBlt(_lumaProbeVp, outView, 0, 1, [new VideoProcessorStream { Enable = true, InputSurface = inView }]);
+            }
+            FinishQueueProbeStagingLocked(now);
+        }
+        catch
+        {
+        }
+    }
+
+    private void FinishQueueProbeStagingLocked(long now)
+    {
+        var stg = _lumaProbeStaging[_lumaProbeWriteIdx];
+        if (stg is null || _lumaProbeRt is null || _context is null) return;
+        _context.CopyResource(stg, _lumaProbeRt);
+        _lumaProbeLastWrittenIdx = _lumaProbeWriteIdx;
+        _lumaProbeWriteIdx = 1 - _lumaProbeWriteIdx;
+        _lumaProbePendingRead = true;
+        _lumaProbePendingTickMs = now;
+    }
+
+    private bool TryReadBgraProbeIsBlackLocked(ID3D11Texture2D staging, uint w, uint h, out bool isBlack, out byte maxChannel)
+    {
+        isBlack = false;
+        maxChannel = 255;
+        if (_context is null) return false;
+        try
+        {
+            MappedSubresource mapped = _context.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+            try
+            {
+                unsafe
+                {
+                    var span = new ReadOnlySpan<byte>((void*)mapped.DataPointer, (int)(mapped.RowPitch * h));
+                    (isBlack, maxChannel) = AnalyzeBgraProbeSpan(span, (int)w, (int)h, (int)mapped.RowPitch);
+                    return true;
+                }
+            }
+            finally
+            {
+                _context.Unmap(staging, 0);
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool ProbeHwTrailingEdgePaddingLocked(
+        ID3D11Texture2D nv12Tex,
+        uint subresourceIndex,
+        int activeLeft,
+        int activeTop,
+        int baseRight,
+        int baseBottom,
+        out int contentRelRight,
+        out int contentRelBottom)
+    {
+        int w = baseRight - activeLeft;
+        int h = baseBottom - activeTop;
+        contentRelRight = w;
+        contentRelBottom = h;
+        if (_device is null || _context is null || _videoDevice is null || _videoContext is null || w < 64 || h < 64)
+        {
+            return false;
+        }
+
+        const uint stripR_W = MaxAutoTrimRightPx;
+        const uint stripR_H = 128;
+        const uint stripB_W = 128;
+        const uint stripB_H = MaxAutoTrimBottomPx;
+
+        try
+        {
+            var sDesc = nv12Tex.Description;
+            if (_edgeRightRt is null)
+            {
+                _edgeRightRt = _device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm, stripR_W, stripR_H, 1, 1, BindFlags.RenderTarget, ResourceUsage.Default));
+                _edgeRightStaging = _device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm, stripR_W, stripR_H, 1, 1, BindFlags.None, ResourceUsage.Staging, CpuAccessFlags.Read));
+                _edgeBottomRt = _device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm, stripB_W, stripB_H, 1, 1, BindFlags.RenderTarget, ResourceUsage.Default));
+                _edgeBottomStaging = _device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm, stripB_W, stripB_H, 1, 1, BindFlags.None, ResourceUsage.Staging, CpuAccessFlags.Read));
+            }
+
+            // Blit interior right strip (exact 1:1 width, vertical middle span to avoid rounded corners)
+            int midY0 = activeTop + h / 8;
+            int midY1 = activeTop + (h * 7) / 8;
+            if (BlitNv12RegionToBgraLocked(nv12Tex, subresourceIndex, sDesc.Width, sDesc.Height,
+                new RawRect(baseRight - (int)stripR_W, midY0, baseRight, midY1),
+                _edgeRightRt!, (int)stripR_W, (int)stripR_H))
+            {
+                _context.CopyResource(_edgeRightStaging!, _edgeRightRt!);
+                contentRelRight = w - CountTrailingBlackColumnsLocked(_edgeRightStaging!, (int)stripR_W, (int)stripR_H, out byte peakR);
+                if (peakR < 28) return false;
+            }
+
+            int midX0 = activeLeft + w / 8;
+            int midX1 = activeLeft + (w * 7) / 8;
+            if (BlitNv12RegionToBgraLocked(nv12Tex, subresourceIndex, sDesc.Width, sDesc.Height,
+                new RawRect(midX0, baseBottom - (int)stripB_H, midX1, baseBottom),
+                _edgeBottomRt!, (int)stripB_W, (int)stripB_H))
+            {
+                _context.CopyResource(_edgeBottomStaging!, _edgeBottomRt!);
+                contentRelBottom = h - CountTrailingBlackRowsLocked(_edgeBottomStaging!, (int)stripB_W, (int)stripB_H);
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool BlitNv12RegionToBgraLocked(
+        ID3D11Texture2D nv12Tex,
+        uint subresourceIndex,
+        uint inW,
+        uint inH,
+        RawRect srcRect,
+        ID3D11Texture2D dstTex,
+        int outW,
+        int outH)
+    {
+        if (_videoDevice is null || _videoContext is null) return false;
+        var content = new VideoProcessorContentDescription
+        {
+            InputFrameFormat = VideoFrameFormat.Progressive,
+            InputWidth = inW,
+            InputHeight = inH,
+            OutputWidth = (uint)outW,
+            OutputHeight = (uint)outH,
+            Usage = VideoUsage.OptimalSpeed,
+        };
+        _videoDevice.CreateVideoProcessorEnumerator(content, out var vpEnum);
+        using (vpEnum)
+        {
+            _videoDevice.CreateVideoProcessor(vpEnum, 0, out var vp);
+            using (vp)
+            {
+                var inDesc = new VideoProcessorInputViewDescription
+                {
+                    ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                    Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = subresourceIndex },
+                };
+                var outDesc = new VideoProcessorOutputViewDescription { ViewDimension = VideoProcessorOutputViewDimension.Texture2D };
+                _videoDevice.CreateVideoProcessorInputView(nv12Tex, vpEnum, inDesc, out var inView);
+                _videoDevice.CreateVideoProcessorOutputView(dstTex, vpEnum, outDesc, out var outView);
+                using (inView)
+                using (outView)
+                {
+                    var dstRect = new RawRect(0, 0, outW, outH);
+                    _videoContext.VideoProcessorSetStreamFrameFormat(vp, 0, VideoFrameFormat.Progressive);
+                    _videoContext.VideoProcessorSetStreamColorSpace(vp, 0, new VideoProcessorColorSpace { YCbCr_Matrix = 1u, Nominal_Range = 1u });
+                    _videoContext.VideoProcessorSetOutputColorSpace(vp, new VideoProcessorColorSpace { Nominal_Range = 2u });
+                    _videoContext.VideoProcessorSetStreamSourceRect(vp, 0, true, srcRect);
+                    _videoContext.VideoProcessorSetStreamDestRect(vp, 0, true, dstRect);
+                    _videoContext.VideoProcessorSetOutputTargetRect(vp, true, dstRect);
+                    _videoContext.VideoProcessorBlt(vp, outView, 0, 1, [new VideoProcessorStream { Enable = true, InputSurface = inView }]);
+                    return true;
+                }
+            }
+        }
+    }
+
+    private int CountTrailingBlackColumnsLocked(ID3D11Texture2D staging, int w, int h, out byte peakAny)
+    {
+        peakAny = 0;
+        if (_context is null) return 0;
+        MappedSubresource mapped = _context.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+        try
+        {
+            unsafe
+            {
+                byte* ptr = (byte*)mapped.DataPointer;
+                int trailing = 0;
+                for (int x = w - 1; x >= 0; x--)
+                {
+                    byte colMax = 0;
+                    for (int y = 0; y < h; y += 2)
+                    {
+                        byte* px = ptr + (long)y * mapped.RowPitch + x * 4;
+                        byte m = Math.Max(px[0], Math.Max(px[1], px[2]));
+                        if (m > colMax) colMax = m;
+                    }
+                    if (colMax > peakAny) peakAny = colMax;
+                    if (colMax <= 10)
+                    {
+                        trailing++;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                for (int x = 0; x < w; x++)
+                {
+                    for (int y = 0; y < h; y += 4)
+                    {
+                        byte* px = ptr + (long)y * mapped.RowPitch + x * 4;
+                        byte m = Math.Max(px[0], Math.Max(px[1], px[2]));
+                        if (m > peakAny) peakAny = m;
+                    }
+                }
+                return trailing;
+            }
+        }
+        finally
+        {
+            _context.Unmap(staging, 0);
+        }
+    }
+
+    private int CountTrailingBlackRowsLocked(ID3D11Texture2D staging, int w, int h)
+    {
+        if (_context is null) return 0;
+        MappedSubresource mapped = _context.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+        try
+        {
+            unsafe
+            {
+                byte* ptr = (byte*)mapped.DataPointer;
+                int trailing = 0;
+                for (int y = h - 1; y >= 0; y--)
+                {
+                    byte rowMax = 0;
+                    byte* row = ptr + (long)y * mapped.RowPitch;
+                    for (int x = 0; x < w; x += 2)
+                    {
+                        byte m = Math.Max(row[x * 4], Math.Max(row[x * 4 + 1], row[x * 4 + 2]));
+                        if (m > rowMax) rowMax = m;
+                    }
+                    if (rowMax <= 10 && trailing == (h - 1 - y))
+                    {
+                        trailing++;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                return trailing;
+            }
+        }
+        finally
+        {
+            _context.Unmap(staging, 0);
         }
     }
 
@@ -1740,6 +2740,20 @@ public sealed class D3D11VideoPresenter : IDisposable
             ReleaseVideoProcessorLocked();
             _blurredTinyTexture?.Dispose();
             _blurredTinyTexture = null;
+            _lumaProbeRt?.Dispose();
+            _lumaProbeRt = null;
+            _lumaProbeStaging[0]?.Dispose();
+            _lumaProbeStaging[0] = null;
+            _lumaProbeStaging[1]?.Dispose();
+            _lumaProbeStaging[1] = null;
+            _edgeRightRt?.Dispose();
+            _edgeRightRt = null;
+            _edgeRightStaging?.Dispose();
+            _edgeRightStaging = null;
+            _edgeBottomRt?.Dispose();
+            _edgeBottomRt = null;
+            _edgeBottomStaging?.Dispose();
+            _edgeBottomStaging = null;
 
             _cpuNv12Texture?.Dispose();
             _cpuNv12Texture = null;

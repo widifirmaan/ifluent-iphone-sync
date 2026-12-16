@@ -10,5 +10,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\IphoneFluent.AppleProtocol\IphoneFluent.AppleProtocol.csproj" />
+    <InternalsVisibleTo Include="IphoneFluent.Protocol.Tests" />
   </ItemGroup>
 </Project>

@@ -11,11 +11,10 @@ public enum ClipboardOrigin
 
 public sealed class LoopGuard
 {
+    private const int MaxEntries = 16;
     private readonly TimeSpan _cooldown;
     private readonly object _gate = new();
-    private string? _lastHash;
-    private ClipboardOrigin _lastOrigin;
-    private DateTimeOffset _lastAt;
+    private readonly List<(string Hash, ClipboardOrigin Origin, DateTimeOffset At)> _entries = new();
 
     public LoopGuard(TimeSpan? cooldown = null)
     {
@@ -35,12 +34,15 @@ public sealed class LoopGuard
     {
         lock (_gate)
         {
-            if (_lastHash is not null &&
-                string.Equals(_lastHash, hash, StringComparison.Ordinal) &&
-                _lastOrigin != incomingFrom &&
-                (now - _lastAt) <= _cooldown)
+            PruneExpiredLocked(now);
+            for (int i = _entries.Count - 1; i >= 0; i--)
             {
-                return true;
+                var e = _entries[i];
+                if (string.Equals(e.Hash, hash, StringComparison.Ordinal) &&
+                    e.Origin != incomingFrom)
+                {
+                    return true;
+                }
             }
             return false;
         }
@@ -50,9 +52,31 @@ public sealed class LoopGuard
     {
         lock (_gate)
         {
-            _lastHash = hash;
-            _lastOrigin = origin;
-            _lastAt = now;
+            PruneExpiredLocked(now);
+            for (int i = _entries.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_entries[i].Hash, hash, StringComparison.Ordinal) &&
+                    _entries[i].Origin == origin)
+                {
+                    _entries.RemoveAt(i);
+                }
+            }
+            _entries.Add((hash, origin, now));
+            while (_entries.Count > MaxEntries)
+            {
+                _entries.RemoveAt(0);
+            }
+        }
+    }
+
+    private void PruneExpiredLocked(DateTimeOffset now)
+    {
+        for (int i = _entries.Count - 1; i >= 0; i--)
+        {
+            if ((now - _entries[i].At) > _cooldown)
+            {
+                _entries.RemoveAt(i);
+            }
         }
     }
 }

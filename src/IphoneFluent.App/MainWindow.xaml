@@ -97,10 +97,58 @@
                                     Visibility="Collapsed">
                                     <StackPanel Spacing="6" HorizontalAlignment="Center">
                                         <FontIcon Glyph="&#xE72E;" FontSize="26" HorizontalAlignment="Center" />
-                                        <TextBlock Text="iPhone Locked" Style="{StaticResource SubtitleTextBlockStyle}" HorizontalAlignment="Center" />
-                                        <TextBlock Text="Screen blurred for privacy. Click Unlock below to resume." FontSize="12" Opacity="0.78" TextWrapping="Wrap" TextAlignment="Center" />
+                                        <TextBlock x:Name="LockedPrivacyTitleText" Text="iPhone Locked" Style="{StaticResource SubtitleTextBlockStyle}" HorizontalAlignment="Center" />
+                                        <TextBlock x:Name="LockedPrivacySubtitleText" Text="Screen blurred for privacy. Click Unlock below to resume." FontSize="12" Opacity="0.78" TextWrapping="Wrap" TextAlignment="Center" />
                                     </StackPanel>
                                 </Border>
+                            </Border>
+
+                            <!-- Large Clipboard File Transfer Progress HUD -->
+                            <Border
+                                x:Name="ClipboardTransferOverlay"
+                                MaxWidth="360"
+                                Margin="16,0,16,18"
+                                Padding="14,10"
+                                CornerRadius="10"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Bottom"
+                                Visibility="Collapsed"
+                                IsHitTestVisible="False"
+                                Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                Canvas.ZIndex="80">
+                                <StackPanel Spacing="6" MinWidth="240">
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock
+                                            x:Name="ClipboardTransferTitleText"
+                                            Text="Uploading..."
+                                            FontSize="12"
+                                            FontWeight="SemiBold"
+                                            TextTrimming="CharacterEllipsis" />
+                                        <TextBlock
+                                            x:Name="ClipboardTransferPercentText"
+                                            Grid.Column="1"
+                                            Text="0%"
+                                            FontSize="12"
+                                            Opacity="0.82" />
+                                    </Grid>
+                                    <ProgressBar
+                                        x:Name="ClipboardTransferProgressBar"
+                                        Minimum="0"
+                                        Maximum="100"
+                                        Value="0" />
+                                    <TextBlock
+                                        x:Name="ClipboardTransferDetailText"
+                                        Text=""
+                                        FontSize="11"
+                                        Opacity="0.72"
+                                        TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
                             </Border>
 
                             <!-- Disconnected / Provisioning Overlay Card -->
@@ -405,6 +453,18 @@
                                 <TextBlock Text="Active Session" Style="{StaticResource BodyStrongTextBlockStyle}" />
                                 <TextBlock x:Name="RailDeviceNameText" Text="Not connected" FontWeight="SemiBold" />
                                 <TextBlock x:Name="RailStatsText" Text="" Opacity="0.72" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed" />
+                                <StackPanel x:Name="SessionPairedPanel" Spacing="2" Visibility="Collapsed">
+                                    <TextBlock x:Name="SessionModelEndpointText" FontSize="12" Opacity="0.78" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="SessionPinStatusText" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                    <TextBlock x:Name="SessionUdidText" FontSize="11" Opacity="0.55" FontFamily="Consolas" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <TextBlock
+                                    x:Name="SessionEmptyText"
+                                    Text="No paired iPhone yet — connect over USB from Mirror &amp; Control to pair."
+                                    FontSize="12"
+                                    Opacity="0.68"
+                                    TextWrapping="Wrap"
+                                    Visibility="Collapsed" />
                                 <Grid ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -425,69 +485,23 @@
                                         IsEnabled="False"
                                         Click="RailDisconnectBtn_Click" />
                                 </Grid>
-                            </StackPanel>
-                        </Border>
-
-                        <!-- Paired iPhone & DPAPI PIN Vault -->
-                        <Border
-                            Padding="16"
-                            CornerRadius="10"
-                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                            BorderThickness="1">
-                            <StackPanel Spacing="8">
-                                <TextBlock Text="Paired iPhone &amp; DPAPI PIN Vault" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                                <Grid>
-                                    <ListView
-                                        x:Name="DevicesListView"
-                                        ItemsSource="{x:Bind Controller.SavedDevices, Mode=OneWay}"
-                                        SelectionMode="None">
-                                        <ListView.ItemTemplate>
-                                            <DataTemplate x:DataType="svc:SavedDeviceItem">
-                                                <Border
-                                                    Margin="0,2"
-                                                    Padding="10,8"
-                                                    CornerRadius="8"
-                                                    Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
-                                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                                    BorderThickness="1">
-                                                    <Grid RowSpacing="8">
-                                                        <Grid.RowDefinitions>
-                                                            <RowDefinition Height="Auto" />
-                                                            <RowDefinition Height="Auto" />
-                                                        </Grid.RowDefinitions>
-                                                        <StackPanel Grid.Row="0" Spacing="2">
-                                                            <TextBlock Text="{x:Bind DisplayName}" FontWeight="SemiBold" />
-                                                            <TextBlock FontSize="12" Opacity="0.78" TextWrapping="Wrap">
-                                                                <Run Text="{x:Bind Model}" />
-                                                                <Run Text=" • " />
-                                                                <Run Text="{x:Bind WifiEndpoint}" />
-                                                                <Run Text=" • " />
-                                                                <Run Text="{x:Bind TailscaleEndpoint}" />
-                                                            </TextBlock>
-                                                            <TextBlock Text="{x:Bind PinStatus}" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                                                            <TextBlock Text="{x:Bind Udid}" FontSize="11" Opacity="0.55" FontFamily="Consolas" TextTrimming="CharacterEllipsis" />
-                                                        </StackPanel>
-                                                        <Grid Grid.Row="1" ColumnSpacing="8">
-                                                            <Grid.ColumnDefinitions>
-                                                                <ColumnDefinition Width="*" />
-                                                                <ColumnDefinition Width="*" />
-                                                            </Grid.ColumnDefinitions>
-                                                            <Button Grid.Column="0" Content="Set PIN" HorizontalAlignment="Stretch" Tag="{x:Bind Udid}" Click="BtnDeviceEditPin_Click" />
-                                                            <Button Grid.Column="1" Content="Forget" HorizontalAlignment="Stretch" Tag="{x:Bind Udid}" Click="BtnDeviceForget_Click" />
-                                                        </Grid>
-                                                    </Grid>
-                                                </Border>
-                                            </DataTemplate>
-                                        </ListView.ItemTemplate>
-                                    </ListView>
-                                    <TextBlock
-                                        x:Name="DevicesEmptyText"
-                                        Text="No paired iPhone yet — connect over USB from Mirror &amp; Control to pair."
-                                        FontSize="12"
-                                        Opacity="0.68"
-                                        Padding="4,6"
-                                        Visibility="Collapsed" />
+                                <Grid x:Name="SessionPairedActionsGrid" ColumnSpacing="8" Visibility="Collapsed">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button
+                                        x:Name="BtnSessionEditPin"
+                                        Grid.Column="0"
+                                        Content="Set PIN"
+                                        HorizontalAlignment="Stretch"
+                                        Click="BtnDeviceEditPin_Click" />
+                                    <Button
+                                        x:Name="BtnSessionForget"
+                                        Grid.Column="1"
+                                        Content="Forget"
+                                        HorizontalAlignment="Stretch"
+                                        Click="BtnDeviceForget_Click" />
                                 </Grid>
                             </StackPanel>
                         </Border>

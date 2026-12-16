@@ -74,9 +74,12 @@ public sealed class UsbSetupStepException : Exception
 /// </summary>
 public sealed class IphoneSession : IAsyncDisposable, IDisposable
 {
+    private readonly SemaphoreSlim _rsdRefreshLock = new(1, 1);
+    private long _lastRsdRefreshTickMs;
+
     public ConnectedDeviceInfo Device { get; }
     public UserspaceIpv6TunnelStack Tunnel { get; }
-    public RsdHandshake Rsd { get; }
+    public RsdHandshake Rsd { get; private set; }
 
     public IphoneSession(ConnectedDeviceInfo device, UserspaceIpv6TunnelStack tunnel, RsdHandshake rsd)
     {
@@ -85,10 +88,50 @@ public sealed class IphoneSession : IAsyncDisposable, IDisposable
         Rsd = rsd;
     }
 
-    public Task<Stream> OpenServiceStreamAsync(string rsdServiceName, CancellationToken ct = default)
+    public async Task RefreshRsdAsync(CancellationToken ct = default)
+    {
+        if (Tunnel.Info.ServerRsdPort == 0)
+        {
+            return;
+        }
+
+        await _rsdRefreshLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            long now = Environment.TickCount64;
+            if (_lastRsdRefreshTickMs > 0 && now - _lastRsdRefreshTickMs < 800)
+            {
+                return;
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            await using var rsdStream = await Tunnel.OpenTcpStreamAsync(Tunnel.Info.ServerRsdPort, timeoutCts.Token)
+                .ConfigureAwait(false);
+            Rsd = await RsdHandshake.PerformAsync(rsdStream, timeoutCts.Token).ConfigureAwait(false);
+            _lastRsdRefreshTickMs = Environment.TickCount64;
+        }
+        finally
+        {
+            try { _rsdRefreshLock.Release(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    public async Task<Stream> OpenServiceStreamAsync(string rsdServiceName, CancellationToken ct = default)
     {
         var svc = Rsd.GetRequiredService(rsdServiceName);
-        return Tunnel.OpenTcpStreamAsync(svc.Port, ct);
+        try
+        {
+            return await Tunnel.OpenTcpStreamAsync(svc.Port, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested &&
+                                   Tunnel.Info.ServerRsdPort != 0 &&
+                                   ex is IOException or TimeoutException)
+        {
+            await RefreshRsdAsync(ct).ConfigureAwait(false);
+            var refreshedSvc = Rsd.GetRequiredService(rsdServiceName);
+            return await Tunnel.OpenTcpStreamAsync(refreshedSvc.Port, ct).ConfigureAwait(false);
+        }
     }
 
     public async Task<CoreDeviceServiceClient> OpenCoreDeviceServiceAsync(string rsdServiceName, CancellationToken ct = default)
@@ -97,8 +140,17 @@ public sealed class IphoneSession : IAsyncDisposable, IDisposable
         return await CoreDeviceServiceClient.CreateAsync(stream, ct).ConfigureAwait(false);
     }
 
-    public void Dispose() => Tunnel.Dispose();
-    public ValueTask DisposeAsync() => Tunnel.DisposeAsync();
+    public void Dispose()
+    {
+        Tunnel.Dispose();
+        try { _rsdRefreshLock.Dispose(); } catch { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await Tunnel.DisposeAsync().ConfigureAwait(false);
+        try { _rsdRefreshLock.Dispose(); } catch { }
+    }
 }
 
 /// <summary>

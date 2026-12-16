@@ -10,6 +10,7 @@ namespace IphoneFluent.Clipboard;
 public sealed class ClipboardInboxWriter
 {
     public const int MaxFileSizeBytes = 96 * 1024 * 1024;
+    public const long MaxInboxTotalBytes = 512L * 1024 * 1024;
     private static readonly HashSet<string> ReservedWindowsNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "CON", "PRN", "AUX", "NUL",
@@ -17,10 +18,12 @@ public sealed class ClipboardInboxWriter
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
     };
 
+    private readonly long _maxTotalBytes;
     public string InboxDirectory { get; }
 
-    public ClipboardInboxWriter(string? baseDirectory = null)
+    public ClipboardInboxWriter(string? baseDirectory = null, long maxTotalBytes = MaxInboxTotalBytes)
     {
+        _maxTotalBytes = Math.Max(0, maxTotalBytes);
         string root = baseDirectory ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "IphoneFluent");
@@ -64,6 +67,7 @@ public sealed class ClipboardInboxWriter
                 await fs.FlushAsync(ct).ConfigureAwait(false);
             }
             File.Move(partPath, finalPath, overwrite: false);
+            EnforceQuotaKeepingFile(finalPath);
             return finalPath;
         }
         catch
@@ -164,6 +168,47 @@ public sealed class ClipboardInboxWriter
             if (!File.Exists(full)) return full;
         }
         return Path.Combine(InboxDirectory, $"{stem}-{Guid.NewGuid():N}{ext}");
+    }
+
+    private void EnforceQuotaKeepingFile(string newestFilePath)
+    {
+        if (_maxTotalBytes <= 0 || !Directory.Exists(InboxDirectory))
+        {
+            return;
+        }
+
+        try
+        {
+            var files = new DirectoryInfo(InboxDirectory)
+                .EnumerateFiles()
+                .Where(f => !f.Name.EndsWith(".part", StringComparison.OrdinalIgnoreCase))
+                .Select(f => new { f.FullName, f.Length, f.LastWriteTimeUtc })
+                .OrderBy(f => f.LastWriteTimeUtc)
+                .ToList();
+
+            long total = files.Sum(f => f.Length);
+            if (total <= _maxTotalBytes)
+            {
+                return;
+            }
+
+            foreach (var f in files)
+            {
+                if (total <= _maxTotalBytes) break;
+                if (string.Equals(f.FullName, newestFilePath, StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    File.Delete(f.FullName);
+                    total -= f.Length;
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch
+        {
+        }
     }
 
     private static void EnsureFreeSpace(string dir, long neededBytes)

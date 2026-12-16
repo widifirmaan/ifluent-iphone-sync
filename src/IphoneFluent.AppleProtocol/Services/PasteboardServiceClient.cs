@@ -379,7 +379,7 @@ public static partial class PasteboardUtis
     public static string UtiForExtension(string ext) => ext.TrimStart('.').ToLowerInvariant() switch
     {
         "pdf" => Pdf,
-        "zip" => PkwareZip,
+        "zip" => Zip,
         "gz" => "org.gnu.gnu-zip-archive",
         "tgz" => "org.gnu.gnu-zip-tar-archive",
         "tar" => "public.tar-archive",
@@ -795,8 +795,11 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
 {
     public const string RsdServiceName = "com.apple.coredevice.pasteboardservice";
     public const string GeneralPasteboard = "general";
+    public const int PlainDataFallbackMaxBytes = 1024 * 1024;
 
     private readonly RemoteXpcClient _xpc;
+
+    public bool IsFaulted => _xpc.IsFaulted;
 
     private PasteboardServiceClient(RemoteXpcClient xpc)
     {
@@ -839,7 +842,9 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
         long itemIndex,
         string uti,
         string pasteboardName = GeneralPasteboard,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        long? expectedBytes = null,
+        Action<long, long>? onProgress = null)
     {
         var req = XpcObject.Dict(new Dictionary<string, XpcObject>(StringComparer.Ordinal)
         {
@@ -849,7 +854,7 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
             ["type"] = XpcObject.String(uti)
         });
         await _xpc.SendObjectAsync(req, expectReply: true, ct).ConfigureAwait(false);
-        var reply = await _xpc.ReceiveAsync(TimeSpan.FromSeconds(120), ct).ConfigureAwait(false);
+        var reply = await _xpc.ReceiveAsync(TimeSpan.FromSeconds(120), ct, expectedBytes, onProgress).ConfigureAwait(false);
         ThrowIfServiceError(reply);
         return reply.Get("data")?.AsData();
     }
@@ -882,10 +887,11 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
     public Task<long?> SetImagesAsync(
         IReadOnlyList<(string Uti, byte[] Bytes)> variants,
         string pasteboardName = GeneralPasteboard,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<long, long>? onProgress = null)
     {
         if (variants.Count == 0) return Task.FromResult<long?>(null);
-        return SetItemVariantsAsync(variants, pasteboardName, ct);
+        return SetItemVariantsAsync(variants, pasteboardName, ct, onProgress);
     }
 
     public Task<long?> SetFileAsync(
@@ -893,20 +899,18 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
         string uti,
         string? fileName,
         string pasteboardName = GeneralPasteboard,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<long, long>? onProgress = null)
     {
         var variants = new List<(string Uti, byte[] Bytes)> { (uti, bytes) };
-        if (string.Equals(uti, PasteboardUtis.PkwareZip, StringComparison.OrdinalIgnoreCase) &&
-            bytes.Length <= 8 * 1024 * 1024)
-        {
-            variants.Add((PasteboardUtis.Zip, bytes));
-        }
         AppendFileMetadataVariants(variants, uti, fileName);
-        if (!string.Equals(uti, PasteboardUtis.PlainData, StringComparison.Ordinal))
+        if (!string.Equals(uti, PasteboardUtis.PlainData, StringComparison.Ordinal) &&
+            (bytes.Length <= PlainDataFallbackMaxBytes ||
+             string.Equals(PasteboardUtis.ExtensionForUti(uti), ".bin", StringComparison.OrdinalIgnoreCase)))
         {
             variants.Add((PasteboardUtis.PlainData, bytes));
         }
-        return SetItemVariantsAsync(variants, pasteboardName, ct);
+        return SetItemVariantsAsync(variants, pasteboardName, ct, onProgress);
     }
 
     public Task<long?> SetImageFileAsync(
@@ -915,7 +919,8 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
         string? fileName,
         byte[]? fallbackPngTwin = null,
         string pasteboardName = GeneralPasteboard,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<long, long>? onProgress = null)
     {
         var variants = new List<(string Uti, byte[] Bytes)> { (uti, bytes) };
         if (fallbackPngTwin is not null &&
@@ -928,8 +933,12 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
             variants.Add((PasteboardUtis.Png, fallbackPngTwin));
         }
         AppendFileMetadataVariants(variants, uti, fileName);
-        variants.Add((PasteboardUtis.PlainData, bytes));
-        return SetItemVariantsAsync(variants, pasteboardName, ct);
+        if (!string.Equals(uti, PasteboardUtis.PlainData, StringComparison.Ordinal) &&
+            bytes.Length <= PlainDataFallbackMaxBytes)
+        {
+            variants.Add((PasteboardUtis.PlainData, bytes));
+        }
+        return SetItemVariantsAsync(variants, pasteboardName, ct, onProgress);
     }
 
     public async Task SetAutoNotifyAsync(
@@ -971,7 +980,8 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
     private async Task<long?> SetItemVariantsAsync(
         IReadOnlyList<(string Uti, byte[] Bytes)> variants,
         string pasteboardName,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<long, long>? onProgress = null)
     {
         long totalBytes = 0;
         var types = new List<XpcObject>(variants.Count);
@@ -1002,7 +1012,7 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
         });
 
         int timeoutSeconds = Math.Clamp((int)(30 + totalBytes / (256 * 1024)), 30, 180);
-        await _xpc.SendObjectAsync(msg, expectReply: true, ct).ConfigureAwait(false);
+        await _xpc.SendObjectAsync(msg, expectReply: true, ct, onProgress).ConfigureAwait(false);
         var reply = await _xpc.ReceiveAsync(TimeSpan.FromSeconds(timeoutSeconds), ct).ConfigureAwait(false);
         ThrowIfServiceError(reply);
         return reply.Get("pasteboard")?.Get("metadata")?.Get("changeCount")?.AsInt64();

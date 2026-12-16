@@ -166,7 +166,7 @@ public sealed class ClipboardEngineTests : IDisposable
         Assert.Equal(".rar", PasteboardUtis.ExtensionForUti("com.rarlab.rar-archive"));
         Assert.Equal("org.7-zip.7-zip-archive", PasteboardUtis.UtiForExtension(".7z"));
         Assert.Equal("org.openxmlformats.wordprocessingml.document", PasteboardUtis.UtiForExtension("docx"));
-        Assert.Equal(PasteboardUtis.PkwareZip, PasteboardUtis.UtiForExtension(".zip"));
+        Assert.Equal(PasteboardUtis.Zip, PasteboardUtis.UtiForExtension(".zip"));
 
         Assert.Equal(".png", PasteboardUtis.DetectExtensionFromMagicBytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]));
         Assert.Equal(".jpg", PasteboardUtis.DetectExtensionFromMagicBytes([0xFF, 0xD8, 0xFF, 0xE0]));
@@ -222,7 +222,7 @@ public sealed class ClipboardEngineTests : IDisposable
     [Theory]
     [InlineData("laporan-ku.docx", "org.openxmlformats.wordprocessingml.document")]
     [InlineData("rekap.xls", "com.microsoft.excel.xls")]
-    [InlineData("arsip-data.zip", PasteboardUtis.PkwareZip)]
+    [InlineData("arsip-data.zip", PasteboardUtis.Zip)]
     [InlineData("dokumen-resmi.pdf", PasteboardUtis.Pdf)]
     public async Task PasteboardServiceClient_SetFileAsync_PreservesFilenameAndOmitsSyntheticFileUrl(string fileName, string expectedUti)
     {
@@ -233,10 +233,6 @@ public sealed class ClipboardEngineTests : IDisposable
         Assert.Equal(88L, changeCount);
         Assert.NotNull(types);
         Assert.Equal(expectedUti, types![0]);
-        if (expectedUti == PasteboardUtis.PkwareZip)
-        {
-            Assert.Contains(PasteboardUtis.Zip, types);
-        }
         Assert.DoesNotContain(PasteboardUtis.FileUrl, types);
         Assert.DoesNotContain(PasteboardUtis.PromisedFileContentType, types);
         Assert.Contains(PasteboardUtis.PlainData, types);
@@ -246,6 +242,69 @@ public sealed class ClipboardEngineTests : IDisposable
         Assert.Equal(fileName, suggested);
         Assert.Equal(fileName, filename);
         Assert.Equal(fileName, urlName);
+    }
+
+    [Fact]
+    public async Task PasteboardServiceClient_LargeFile_OmitsDuplicatePlainDataAndReportsUploadProgress()
+    {
+        byte[] largePdf = new byte[PasteboardServiceClient.PlainDataFallbackMaxBytes + 512 * 1024];
+        "%PDF-1.7"u8.CopyTo(largePdf);
+        var reports = new List<(long Done, long Total)>();
+
+        var (changeCount, types, suggested, _, _) = await CaptureLoopbackSetAsync(
+            client => client.SetFileAsync(
+                largePdf,
+                PasteboardUtis.Pdf,
+                "huge-report.pdf",
+                onProgress: (done, total) => reports.Add((done, total))));
+
+        Assert.Equal(88L, changeCount);
+        Assert.NotNull(types);
+        Assert.Equal(PasteboardUtis.Pdf, types![0]);
+        Assert.DoesNotContain(PasteboardUtis.PlainData, types);
+        Assert.Equal("huge-report.pdf", suggested);
+        Assert.True(reports.Count >= 3);
+        Assert.Equal(0, reports[0].Done);
+        Assert.True(reports[^1].Done == reports[^1].Total && reports[^1].Total >= largePdf.Length);
+    }
+
+    [Fact]
+    public async Task ClipboardInboxWriter_EnforcesTotalQuotaEvictingOldestFiles()
+    {
+        var writer = new ClipboardInboxWriter(_tempDir, maxTotalBytes: 25);
+        string p1 = await writer.WriteAtomicAsync(new byte[12], PasteboardUtis.PlainData, "first.bin");
+        File.SetLastWriteTimeUtc(p1, DateTime.UtcNow.AddMinutes(-10));
+        string p2 = await writer.WriteAtomicAsync(new byte[12], PasteboardUtis.PlainData, "second.bin");
+        File.SetLastWriteTimeUtc(p2, DateTime.UtcNow.AddMinutes(-5));
+        string p3 = await writer.WriteAtomicAsync(new byte[12], PasteboardUtis.PlainData, "third.bin");
+
+        Assert.False(File.Exists(p1));
+        Assert.True(File.Exists(p2));
+        Assert.True(File.Exists(p3));
+    }
+
+    [Fact]
+    public void WindowsClipboardBridge_SequenceNumberSuppressionAndHttpWebLinkDetection()
+    {
+        uint seq = 10;
+        var bridge = new WindowsClipboardBridge(_ => Task.CompletedTask, () => seq);
+
+        bridge.BeginSelfWrite();
+        Assert.True(bridge.IsSuppressedSelfEvent());
+        seq = 11;
+        bridge.EndSelfWrite();
+
+        Assert.True(bridge.IsSuppressedSelfEvent());
+        seq = 12; // Immediate user copy right after iPhone sync!
+        Assert.False(bridge.IsSuppressedSelfEvent());
+
+        Assert.True(WindowsClipboardBridge.TryNormalizeHttpWebLink("  https://example.com/path?a=1 ", out string url));
+        Assert.Equal("https://example.com/path?a=1", url);
+        Assert.False(WindowsClipboardBridge.TryNormalizeHttpWebLink("lihat https://example.com", out _));
+        Assert.False(WindowsClipboardBridge.TryNormalizeHttpWebLink("ftp://example.com/file", out _));
+
+        Assert.True(ImageTranscoder.IsPngSignature([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]));
+        Assert.False(ImageTranscoder.IsPngSignature([0xFF, 0xD8, 0xFF, 0xE0]));
     }
 
     private static async Task<(long? ChangeCount, List<string>? Types, string? Suggested, string? Filename, string? UrlName)> CaptureLoopbackSetAsync(
@@ -273,8 +332,8 @@ public sealed class ClipboardEngineTests : IDisposable
 
                 var recvBuf = new List<byte>();
                 var ch1Buf = new List<byte>();
-                byte[] scratch = new byte[4096];
-                DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+                byte[] scratch = new byte[65536];
+                DateTime deadline = DateTime.UtcNow.AddSeconds(10);
 
                 while (DateTime.UtcNow < deadline)
                 {
@@ -292,6 +351,13 @@ public sealed class ClipboardEngineTests : IDisposable
                         }
                         else if (frame is AppleProtocol.RemoteXpc.Http2Frame.DataFrame df && df.StreamId == 1)
                         {
+                            if (df.Payload.Length > 0)
+                            {
+                                uint len = (uint)df.Payload.Length;
+                                await ns.WriteAsync(AppleProtocol.RemoteXpc.Http2Codec.SerializeWindowUpdate(0, len));
+                                await ns.WriteAsync(AppleProtocol.RemoteXpc.Http2Codec.SerializeWindowUpdate(df.StreamId, len));
+                                await ns.FlushAsync();
+                            }
                             ch1Buf.AddRange(df.Payload);
                             while (AppleProtocol.RemoteXpc.XpcMessage.TryDecode(ch1Buf.ToArray(), out var xpcMsg, out int xConsumed))
                             {
@@ -384,6 +450,275 @@ public sealed class ClipboardEngineTests : IDisposable
         Assert.False(File.Exists(dummyFile));
         Assert.Empty(engine.History);
     }
+
+    [Fact]
+    public async Task ClipboardSyncEngine_PushLoop_AutoRefreshesStaleRsdPortAndRecoversFromTcpReset()
+    {
+        // End-to-end loopback CDTunnel + UserspaceIpv6TunnelStack + RSD + PasteboardService:
+        // 1) Initial attach connects push & rpc on port 55755
+        // 2) Simulated iPhone pasteboardservice crashes/restarts: sends RST on 55755 and moves RSD port -> 55756
+        // 3) ClipboardSyncEngine auto-heals via RefreshRsdAsync without killing listener or dropping item!
+        var tcpListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        tcpListener.Start();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        int listenerPort = ((System.Net.IPEndPoint)tcpListener.LocalEndpoint).Port;
+
+        byte[] hostIp = System.Net.IPAddress.Parse("fd00::1").GetAddressBytes();
+        byte[] peerIp = System.Net.IPAddress.Parse("fd00::2").GetAddressBytes();
+        const ushort rsdPort = 58783;
+        int currentPastePort = 55755;
+        int pushResetSent = 0;
+        long receivedRecoveredChange = 0;
+        var recoveredTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task serverTask = Task.Run(async () =>
+        {
+            using var srvTcp = await tcpListener.AcceptTcpClientAsync(cts.Token);
+            using var ns = srvTcp.GetStream();
+            byte[] magicHdr = new byte[10];
+            await ns.ReadExactlyAsync(magicHdr, cts.Token);
+            int reqLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(magicHdr.AsSpan(8, 2));
+            await ns.ReadExactlyAsync(new byte[reqLen], cts.Token);
+
+            byte[] hsJson = Encoding.UTF8.GetBytes("""
+            {"serverAddress":"fd00::2","serverRSDPort":58783,"clientParameters":{"address":"fd00::1","netmask":"ffff:ffff::","mtu":1500}}
+            """.Trim());
+            byte[] hsFrame = new byte[10 + hsJson.Length];
+            "CDTunnel"u8.CopyTo(hsFrame);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(hsFrame.AsSpan(8, 2), (ushort)hsJson.Length);
+            hsJson.CopyTo(hsFrame, 10);
+            await ns.WriteAsync(hsFrame, cts.Token);
+            await ns.FlushAsync(cts.Token);
+
+            var sendLock = new SemaphoreSlim(1, 1);
+            async Task SendTcpToClientAsync(ushort srcPort, ushort dstPort, uint seq, uint ack, AppleProtocol.Tunnel.TcpHeaderFlags flags, byte[] payload)
+            {
+                byte[] pkt = AppleProtocol.Tunnel.TunnelPacketCodec.BuildIpv6TcpPacket(
+                    peerIp, hostIp, srcPort, dstPort, seq, ack, flags, 65535, payload);
+                await sendLock.WaitAsync(cts.Token);
+                try { await ns.WriteAsync(pkt, cts.Token); await ns.FlushAsync(cts.Token); }
+                finally { sendLock.Release(); }
+            }
+
+            // Track lightweight per-connection server seq/ack state
+            var states = new System.Collections.Concurrent.ConcurrentDictionary<(ushort Src, ushort Dst), (uint Seq, uint Ack, List<byte> Buf, List<byte> Ch1, bool Handshaken, bool IsPush, bool Closed)>();
+
+            while (!cts.IsCancellationRequested)
+            {
+                byte[] ipHdr = new byte[40];
+                try { await ns.ReadExactlyAsync(ipHdr, cts.Token); }
+                catch { break; }
+                ushort payLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(ipHdr.AsSpan(4, 2));
+                byte[] pkt = new byte[40 + payLen];
+                ipHdr.CopyTo(pkt, 0);
+                if (payLen > 0) await ns.ReadExactlyAsync(pkt.AsMemory(40, payLen), cts.Token);
+
+                if (!AppleProtocol.Tunnel.TunnelPacketCodec.TryParseIpv6(pkt, out var v6) ||
+                    v6.NextHeader != AppleProtocol.Tunnel.TunnelPacketCodec.ProtoTcp ||
+                    !AppleProtocol.Tunnel.TunnelPacketCodec.TryParseTcp(v6.Payload, out var tcp))
+                {
+                    continue;
+                }
+
+                var key = (tcp.DestinationPort, tcp.SourcePort);
+                if ((tcp.Flags & AppleProtocol.Tunnel.TcpHeaderFlags.Syn) != 0)
+                {
+                    int livePaste = Volatile.Read(ref currentPastePort);
+                    if (tcp.DestinationPort != rsdPort && tcp.DestinationPort != livePaste)
+                    {
+                        // Stale port: reject with immediate TCP RST!
+                        await SendTcpToClientAsync(tcp.DestinationPort, tcp.SourcePort, 1, tcp.SequenceNumber + 1,
+                            AppleProtocol.Tunnel.TcpHeaderFlags.Rst | AppleProtocol.Tunnel.TcpHeaderFlags.Ack, []);
+                        continue;
+                    }
+                    uint srvIsn = 9000;
+                    states[key] = (srvIsn + 1, tcp.SequenceNumber + 1, [], [], false, false, false);
+                    await SendTcpToClientAsync(tcp.DestinationPort, tcp.SourcePort, srvIsn, tcp.SequenceNumber + 1,
+                        AppleProtocol.Tunnel.TcpHeaderFlags.Syn | AppleProtocol.Tunnel.TcpHeaderFlags.Ack, []);
+                    continue;
+                }
+
+                if ((tcp.Flags & AppleProtocol.Tunnel.TcpHeaderFlags.Fin) != 0 || (tcp.Flags & AppleProtocol.Tunnel.TcpHeaderFlags.Rst) != 0)
+                {
+                    states.TryRemove(key, out _);
+                    continue;
+                }
+
+                if (tcp.Payload.Length == 0 || !states.TryGetValue(key, out var st) || st.Closed) continue;
+                st.Ack += (uint)tcp.Payload.Length;
+                st.Buf.AddRange(tcp.Payload.ToArray());
+
+                if (!st.Handshaken && st.Buf.Count >= 24 && Encoding.ASCII.GetString(st.Buf.Take(24).ToArray()).StartsWith("PRI * HTTP/2.0", StringComparison.Ordinal))
+                {
+                    st.Buf.RemoveRange(0, 24);
+                    st.Handshaken = true;
+                    byte[] settings = AppleProtocol.RemoteXpc.Http2Codec.SerializeSettings([]);
+                    await SendTcpToClientAsync(key.DestinationPort, key.SourcePort, st.Seq, st.Ack,
+                        AppleProtocol.Tunnel.TcpHeaderFlags.Ack | AppleProtocol.Tunnel.TcpHeaderFlags.Psh, settings);
+                    st.Seq += (uint)settings.Length;
+                }
+
+                while (AppleProtocol.RemoteXpc.Http2Codec.TryParseFrame(st.Buf.ToArray(), out var frame, out int consumed))
+                {
+                    st.Buf.RemoveRange(0, consumed);
+                    if (frame is AppleProtocol.RemoteXpc.Http2Frame.PingFrame pf && (pf.Flags & 0x01) == 0)
+                    {
+                        byte[] ackPing = AppleProtocol.RemoteXpc.Http2Codec.SerializePing(pf.OpaqueData, 0x01);
+                        await SendTcpToClientAsync(key.DestinationPort, key.SourcePort, st.Seq, st.Ack,
+                            AppleProtocol.Tunnel.TcpHeaderFlags.Ack | AppleProtocol.Tunnel.TcpHeaderFlags.Psh, ackPing);
+                        st.Seq += (uint)ackPing.Length;
+                    }
+                    else if (frame is AppleProtocol.RemoteXpc.Http2Frame.DataFrame df && df.StreamId == 1)
+                    {
+                        st.Ch1.AddRange(df.Payload);
+                        while (AppleProtocol.RemoteXpc.XpcMessage.TryDecode(st.Ch1.ToArray(), out var xm, out int xc))
+                        {
+                            st.Ch1.RemoveRange(0, xc);
+                            var pl = xm?.Body?.ToPlist();
+                            if (xm is null || pl is null || pl.Kind != PlistKind.Dictionary || pl.DictValue!.Count == 0) continue;
+
+                            if (key.DestinationPort == rsdPort && string.Equals(pl.Get("MessageType")?.AsString(), "Handshake", StringComparison.Ordinal))
+                            {
+                                var rsdReply = AppleProtocol.RemoteXpc.XpcObject.Dict(new(StringComparer.Ordinal)
+                                {
+                                    ["MessageType"] = AppleProtocol.RemoteXpc.XpcObject.String("Handshake"),
+                                    ["UUID"] = AppleProtocol.RemoteXpc.XpcObject.String("MOCK-RSD"),
+                                    ["MessagingProtocolVersion"] = AppleProtocol.RemoteXpc.XpcObject.Int64(7),
+                                    ["Services"] = AppleProtocol.RemoteXpc.XpcObject.Dict(new(StringComparer.Ordinal)
+                                    {
+                                        [PasteboardServiceClient.RsdServiceName] = AppleProtocol.RemoteXpc.XpcObject.Dict(new(StringComparer.Ordinal)
+                                        {
+                                            ["Port"] = AppleProtocol.RemoteXpc.XpcObject.String(Volatile.Read(ref currentPastePort).ToString())
+                                        })
+                                    })
+                                });
+                                byte[] rBytes = new AppleProtocol.RemoteXpc.XpcMessage(
+                                    AppleProtocol.RemoteXpc.XpcFlags.DataFlag | AppleProtocol.RemoteXpc.XpcFlags.AlwaysSet, 1, rsdReply).Encode();
+                                byte[] fBytes = AppleProtocol.RemoteXpc.Http2Codec.SerializeData(1, rBytes, false);
+                                await SendTcpToClientAsync(key.DestinationPort, key.SourcePort, st.Seq, st.Ack,
+                                    AppleProtocol.Tunnel.TcpHeaderFlags.Ack | AppleProtocol.Tunnel.TcpHeaderFlags.Psh, fBytes);
+                                st.Seq += (uint)fBytes.Length;
+                                continue;
+                            }
+
+                            string? cmd = pl.Get("command")?.AsString();
+                            if (cmd == "AUTONOTIFY")
+                            {
+                                st.IsPush = true;
+                                if (key.DestinationPort == 55755 && Interlocked.CompareExchange(ref pushResetSent, 1, 0) == 0)
+                                {
+                                    // Rotate pasteboardservice onto port 55756 and reset the initial push stream!
+                                    Volatile.Write(ref currentPastePort, 55756);
+                                    st.Closed = true;
+                                    _ = Task.Run(async () =>
+                                    {
+                                        await Task.Delay(80);
+                                        await SendTcpToClientAsync(key.DestinationPort, key.SourcePort, st.Seq, st.Ack,
+                                            AppleProtocol.Tunnel.TcpHeaderFlags.Rst | AppleProtocol.Tunnel.TcpHeaderFlags.Ack, []);
+                                    });
+                                }
+                                else if (key.DestinationPort == 55756)
+                                {
+                                    // Emit a real clipboard push on the recovered new port!
+                                    var pushObj = BuildMockTextSnapshotXpc(changeCount: 202, text: "Recovered After Reset");
+                                    byte[] pBytes = new AppleProtocol.RemoteXpc.XpcMessage(
+                                        AppleProtocol.RemoteXpc.XpcFlags.DataFlag | AppleProtocol.RemoteXpc.XpcFlags.AlwaysSet, 1, pushObj).Encode();
+                                    byte[] fBytes = AppleProtocol.RemoteXpc.Http2Codec.SerializeData(1, pBytes, false);
+                                    await SendTcpToClientAsync(key.DestinationPort, key.SourcePort, st.Seq, st.Ack,
+                                        AppleProtocol.Tunnel.TcpHeaderFlags.Ack | AppleProtocol.Tunnel.TcpHeaderFlags.Psh, fBytes);
+                                    st.Seq += (uint)fBytes.Length;
+                                }
+                            }
+                            else if (cmd == "PULL")
+                            {
+                                long cc = key.DestinationPort == 55756 ? 202 : 201;
+                                var pullObj = BuildMockTextSnapshotXpc(cc, cc == 202 ? "Recovered After Reset" : "Initial Clip");
+                                byte[] rBytes = new AppleProtocol.RemoteXpc.XpcMessage(
+                                    AppleProtocol.RemoteXpc.XpcFlags.DataFlag | AppleProtocol.RemoteXpc.XpcFlags.AlwaysSet, xm.MessageId, pullObj).Encode();
+                                byte[] fBytes = AppleProtocol.RemoteXpc.Http2Codec.SerializeData(AppleProtocol.RemoteXpc.RemoteXpcClient.ReplyChannel, rBytes, false);
+                                await SendTcpToClientAsync(key.DestinationPort, key.SourcePort, st.Seq, st.Ack,
+                                    AppleProtocol.Tunnel.TcpHeaderFlags.Ack | AppleProtocol.Tunnel.TcpHeaderFlags.Psh, fBytes);
+                                st.Seq += (uint)fBytes.Length;
+                            }
+                        }
+                    }
+                }
+                states[key] = st;
+            }
+        });
+
+        try
+        {
+            using var cliTcp = new System.Net.Sockets.TcpClient();
+            await cliTcp.ConnectAsync(System.Net.IPAddress.Loopback, listenerPort, cts.Token);
+            var cdTunnel = await AppleProtocol.Tunnel.CdTunnel.HandshakeAsync(cliTcp.GetStream(), cts.Token);
+            await using var stack = new AppleProtocol.Tunnel.UserspaceIpv6TunnelStack(cdTunnel);
+            await using var rsdStream = await stack.OpenTcpStreamAsync(rsdPort, cts.Token);
+            var rsd = await AppleProtocol.RemoteXpc.RsdHandshake.PerformAsync(rsdStream, cts.Token);
+
+            var devInfo = new AppleProtocol.ConnectedDeviceInfo("TEST-UDID", "MockPhone", "iPhone15,5", "", 0,
+                AppleProtocol.ConnectionTransportKind.Wifi, "127.0.0.1", true);
+            await using var session = new AppleProtocol.IphoneSession(devInfo, stack, rsd);
+
+            var syncedTitles = new List<string>();
+            var warnings = new List<string>();
+            var bridge = new WindowsClipboardBridge(_ => Task.CompletedTask);
+            var inbox = new ClipboardInboxWriter(_tempDir);
+            await using var engine = new ClipboardSyncEngine(bridge, inbox);
+            engine.SyncWarning += w => warnings.Add(w);
+            engine.ItemSynced += entry =>
+            {
+                syncedTitles.Add(entry.Title);
+                if (entry.Title.Contains("Recovered After Reset", StringComparison.Ordinal))
+                {
+                    Interlocked.Exchange(ref receivedRecoveredChange, 1);
+                    recoveredTcs.TrySetResult(entry.Title);
+                }
+            };
+
+            await engine.AttachAsync(session, cts.Token);
+            string got = await recoveredTcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Contains("Recovered After Reset", got);
+            Assert.Equal(1, Interlocked.Read(ref receivedRecoveredChange));
+            Assert.Empty(warnings); // Silent self-heal on 1st RST without noisy warning!
+            Assert.Equal(55756, session.Rsd.GetRequiredService(PasteboardServiceClient.RsdServiceName).Port);
+        }
+        finally
+        {
+            cts.Cancel();
+            tcpListener.Stop();
+            try { await serverTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+        }
+    }
+
+    private static AppleProtocol.RemoteXpc.XpcObject BuildMockTextSnapshotXpc(long changeCount, string text) =>
+        AppleProtocol.RemoteXpc.XpcObject.Dict(new(StringComparer.Ordinal)
+        {
+            ["command"] = AppleProtocol.RemoteXpc.XpcObject.String("PUSH"),
+            ["pasteboard"] = AppleProtocol.RemoteXpc.XpcObject.Dict(new(StringComparer.Ordinal)
+            {
+                ["metadata"] = AppleProtocol.RemoteXpc.XpcObject.Dict(new(StringComparer.Ordinal)
+                {
+                    ["pasteboardName"] = AppleProtocol.RemoteXpc.XpcObject.String("general"),
+                    ["changeCount"] = AppleProtocol.RemoteXpc.XpcObject.Int64(changeCount)
+                }),
+                ["items"] = AppleProtocol.RemoteXpc.XpcObject.Array([
+                    AppleProtocol.RemoteXpc.XpcObject.Dict(new(StringComparer.Ordinal)
+                    {
+                        ["types"] = AppleProtocol.RemoteXpc.XpcObject.Array([
+                            AppleProtocol.RemoteXpc.XpcObject.String(PasteboardUtis.Utf8PlainText)
+                        ]),
+                        ["data"] = AppleProtocol.RemoteXpc.XpcObject.Dict(new(StringComparer.Ordinal)
+                        {
+                            [PasteboardUtis.Utf8PlainText] = AppleProtocol.RemoteXpc.XpcObject.Dict(new(StringComparer.Ordinal)
+                            {
+                                ["data"] = AppleProtocol.RemoteXpc.XpcObject.Data(Encoding.UTF8.GetBytes(text))
+                            })
+                        })
+                    })
+                ])
+            })
+        });
 
     public void Dispose()
     {

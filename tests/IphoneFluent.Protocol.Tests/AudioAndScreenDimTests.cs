@@ -256,6 +256,16 @@ public class AudioAndScreenDimTests
         bool secondAttempt = await hid.TryAutoUnlockWithPinAsync("258064", noPin: false);
         Assert.False(secondAttempt);
         Assert.Equal(bytesAfterFirst, indigoOut.Length);
+
+        // Explicit Unlock button press (allowRepeatAfterManualLock: true) executes PIN unlock again cleanly.
+        bool manualUnlock = await hid.TryAutoUnlockWithPinAsync("258064", noPin: false, allowRepeatAfterManualLock: true);
+        Assert.True(manualUnlock);
+        Assert.True(indigoOut.Length > bytesAfterFirst);
+
+        await hid.LockScreenAsync(force: true, respectDebounce: false);
+        Assert.True(hid.IsLockedByController);
+        hid.ClearLockState();
+        Assert.False(hid.IsLockedByController);
     }
 
     [Fact]
@@ -468,5 +478,111 @@ public class AudioAndScreenDimTests
             }
             return count;
         }
+    }
+
+    [Fact]
+    public void TrackpadScrollPlanner_InterpolatesSmoothlyResetsRunwayAndBrakesOnIdle()
+    {
+        var planner = new TrackpadScrollPlanner();
+
+        // Tiny < deadzone jitter does not initiate touch.
+        planner.AddWheelDelta(4, 0.50, 100);
+        Assert.Equal(ScrollActionKind.None, planner.Step(100).Kind);
+
+        // Discrete 120-notch splits smoothly across multiple rate-capped ticks without jumping.
+        planner.AddWheelDelta(120, 0.50, 120);
+        var s1 = planner.Step(120);
+        Assert.Equal(ScrollActionKind.BeginAndMove, s1.Kind);
+        Assert.Equal(TrackpadScrollPlanner.RunwayAnchorY, s1.FromY, 3);
+        Assert.InRange(s1.ToY - s1.FromY, 0.015, TrackpadScrollPlanner.MaxNormalizedStepPerTick + 0.0001);
+
+        var moves = new List<ScrollStepCommand> { s1 };
+        for (int i = 1; i <= 5; i++)
+        {
+            var st = planner.Step(120 + i * 16);
+            if (st.Kind != ScrollActionKind.None)
+            {
+                moves.Add(st);
+            }
+        }
+        Assert.True(moves.Count >= 4);
+        Assert.All(moves, m => Assert.NotEqual(ScrollActionKind.BrakeAndRelease, m.Kind));
+
+        // Continuous Precision Trackpad push past upper runway must emit ResetRunwayAndMove seamlessly.
+        bool sawReset = false;
+        for (int t = 0; t < 20; t++)
+        {
+            planner.AddWheelDelta(60, 0.52, 300 + t * 16);
+            var st = planner.Step(300 + t * 16);
+            if (st.Kind == ScrollActionKind.ResetRunwayAndMove)
+            {
+                sawReset = true;
+                break;
+            }
+        }
+        Assert.True(sawReset);
+
+        // Draining remaining delta then waiting past IdleReleaseMs must emit BrakeAndRelease.
+        long tick = 800;
+        ScrollStepCommand finalCmd = default;
+        for (int i = 0; i < 40; i++)
+        {
+            var st = planner.Step(tick);
+            if (st.Kind == ScrollActionKind.BrakeAndRelease)
+            {
+                finalCmd = st;
+                break;
+            }
+            tick += 20;
+        }
+        Assert.Equal(ScrollActionKind.BrakeAndRelease, finalCmd.Kind);
+        Assert.False(planner.IsActive);
+    }
+
+    [Fact]
+    public void D3D11VideoPresenter_Nv12AndBgraProbes_DetectLockScreenAndTrailingPadding()
+    {
+        const int w = 264;
+        const int h = 272;
+        byte[] nv12Black = new byte[w * h];
+        Array.Fill(nv12Black, (byte)16); // BT.709 studio black (locked iPhone screen off)
+
+        var blackAnalysis = D3D11VideoPresenter.AnalyzeNv12LumaSpan(nv12Black, w, h, w, 0, 0, w, h);
+        Assert.True(blackAnalysis.Valid);
+        Assert.True(blackAnalysis.IsUniformBlack);
+
+        // Dark mode wallpaper / UI with top status bar clock & home indicator must NOT trigger black lock.
+        byte[] nv12DarkMode = (byte[])nv12Black.Clone();
+        for (int x = 100; x < 160; x++)
+        {
+            nv12DarkMode[12 * w + x] = 210;
+        }
+        var darkAnalysis = D3D11VideoPresenter.AnalyzeNv12LumaSpan(nv12DarkMode, w, h, w, 0, 0, w, h);
+        Assert.True(darkAnalysis.Valid);
+        Assert.False(darkAnalysis.IsUniformBlack);
+
+        // Simulated VideoToolbox container 264x272 around 256x256 active screen (8px right, 16px bottom padding).
+        byte[] nv12Padded = new byte[w * h];
+        Array.Fill(nv12Padded, (byte)16);
+        for (int y = 0; y < 256; y++)
+        {
+            for (int x = 0; x < 256; x++)
+            {
+                nv12Padded[y * w + x] = 160;
+            }
+        }
+        var padAnalysis = D3D11VideoPresenter.AnalyzeNv12LumaSpan(nv12Padded, w, h, w, 0, 0, w, h);
+        Assert.True(padAnalysis.Valid);
+        Assert.False(padAnalysis.IsUniformBlack);
+        Assert.Equal(256, padAnalysis.ContentRight);
+        Assert.Equal(256, padAnalysis.ContentBottom);
+
+        // GPU BGRA probe check
+        byte[] bgraBlack = new byte[16 * 32 * 4];
+        for (int i = 3; i < bgraBlack.Length; i += 4) bgraBlack[i] = 255;
+        Assert.True(D3D11VideoPresenter.AnalyzeBgraProbeSpan(bgraBlack, 16, 32, 16 * 4).IsUniformBlack);
+
+        bgraBlack[(5 * 16 + 8) * 4 + 1] = 120; // visible pixel
+        Assert.False(D3D11VideoPresenter.AnalyzeBgraProbeSpan(bgraBlack, 16, 32, 16 * 4).IsUniformBlack);
     }
 }

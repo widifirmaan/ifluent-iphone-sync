@@ -54,6 +54,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
     private readonly ConcurrentDictionary<(ushort Local, ushort Remote), TunnelTcpStream> _tcpStreams = new();
     private readonly ConcurrentDictionary<ushort, TunnelUdpSocket> _udpSockets = new();
     private int _ephemeralPort = 49152;
+    private int _disposed;
 
     public UserspaceIpv6TunnelStack(CdTunnel tunnel)
     {
@@ -217,7 +218,11 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
 
     public async ValueTask DisposeAsync()
     {
-        _pumpCts.Cancel();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        try { _pumpCts.Cancel(); } catch (ObjectDisposedException) { }
         foreach (var sock in _udpSockets.Values) sock.Dispose();
         foreach (var s in _tcpStreams.Values)
         {
@@ -496,6 +501,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
         {
             if (disposing && Interlocked.Exchange(ref _disposedState, 1) == 0)
             {
+                Fail(new ObjectDisposedException(nameof(TunnelTcpStream)));
                 try
                 {
                     uint finSeq;
@@ -515,8 +521,8 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                 {
                 }
                 _stack.ReleaseTcpStream(_localPort, _remotePort);
-                _txLock.Dispose();
-                _rxReadLock.Dispose();
+                try { _txLock.Dispose(); } catch { }
+                try { _rxReadLock.Dispose(); } catch { }
             }
             base.Dispose(disposing);
         }
@@ -525,6 +531,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
         {
             if (Interlocked.Exchange(ref _disposedState, 1) == 0)
             {
+                Fail(new ObjectDisposedException(nameof(TunnelTcpStream)));
                 try
                 {
                     uint finSeq;
@@ -544,8 +551,8 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                 {
                 }
                 _stack.ReleaseTcpStream(_localPort, _remotePort);
-                _txLock.Dispose();
-                _rxReadLock.Dispose();
+                try { _txLock.Dispose(); } catch { }
+                try { _rxReadLock.Dispose(); } catch { }
             }
             GC.SuppressFinalize(this);
         }

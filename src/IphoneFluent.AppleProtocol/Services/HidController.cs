@@ -130,6 +130,8 @@ public sealed class HidController : IAsyncDisposable
     public bool IsSpeakerMutedForForward => Volatile.Read(ref _speakerMuteFlag.State) != 0;
     public bool IsLockedByController => _isLockedByController;
 
+    public void ClearLockState() => _isLockedByController = false;
+
     internal static HidController CreateForTesting(
         Stream indigoStream,
         Stream universalStream,
@@ -707,9 +709,10 @@ public sealed class HidController : IAsyncDisposable
         string? pin,
         bool noPin,
         CancellationToken ct = default,
-        Action<string>? diagnosticLog = null)
+        Action<string>? diagnosticLog = null,
+        bool allowRepeatAfterManualLock = false)
     {
-        if (_unlockAttemptedThisSession || noPin || string.IsNullOrWhiteSpace(pin))
+        if ((!allowRepeatAfterManualLock && _unlockAttemptedThisSession) || noPin || string.IsNullOrWhiteSpace(pin))
         {
             return false;
         }
@@ -1279,5 +1282,153 @@ public sealed class HidController : IAsyncDisposable
             _sendLock.Release();
             _sendLock.Dispose();
         }
+    }
+}
+
+public enum ScrollActionKind
+{
+    None,
+    BeginAndMove,
+    Move,
+    ResetRunwayAndMove,
+    BrakeAndRelease
+}
+
+public readonly record struct ScrollStepCommand(
+    ScrollActionKind Kind,
+    double AnchorX,
+    double FromY,
+    double ToY);
+
+/// <summary>
+/// Converts high-frequency Windows Precision Trackpad deltas and discrete mouse-wheel notches
+/// into a smooth, rate-capped continuous virtual finger drag with zero-velocity stationary braking.
+/// </summary>
+public sealed class TrackpadScrollPlanner
+{
+    public const double RunwayMinY = 0.18;
+    public const double RunwayMaxY = 0.84;
+    public const double RunwayAnchorY = 0.50;
+    public const double ScrollDistancePerNotch = 0.085;
+    public const double MaxNormalizedStepPerTick = 0.022;
+    public const double MaxPendingNotches = 3.0;
+    public const int StartDeadzoneDelta = 10;
+    public const long IdleReleaseMs = 135;
+
+    private bool _active;
+    private double _anchorX = 0.50;
+    private double _currentY = RunwayAnchorY;
+    private double _pendingDelta;
+    private int _idlePreStartDelta;
+    private long _lastDeltaTickMs;
+
+    public bool IsActive => _active;
+    public double CurrentY => _currentY;
+    public double AnchorX => _anchorX;
+
+    public void AddWheelDelta(int delta, double normalizedX, long nowTickMs)
+    {
+        if (delta == 0)
+        {
+            return;
+        }
+
+        double clampedX = Math.Clamp(normalizedX, 0.16, 0.84);
+        if (!_active)
+        {
+            if (nowTickMs - _lastDeltaTickMs > 90 || (_idlePreStartDelta != 0 && Math.Sign(delta) != Math.Sign(_idlePreStartDelta)))
+            {
+                _idlePreStartDelta = 0;
+            }
+            _lastDeltaTickMs = nowTickMs;
+            _idlePreStartDelta += delta;
+            if (Math.Abs(_idlePreStartDelta) < StartDeadzoneDelta)
+            {
+                return;
+            }
+            _pendingDelta = _idlePreStartDelta;
+            _idlePreStartDelta = 0;
+            _anchorX = clampedX;
+            _currentY = RunwayAnchorY;
+        }
+        else
+        {
+            if (_pendingDelta != 0 && Math.Sign(delta) != Math.Sign(_pendingDelta))
+            {
+                _pendingDelta = 0;
+            }
+            _lastDeltaTickMs = nowTickMs;
+            double maxDelta = MaxPendingNotches * 120.0;
+            _pendingDelta = Math.Clamp(_pendingDelta + delta, -maxDelta, maxDelta);
+            // Smoothly follow slight cursor X shifts without sudden lateral jumps
+            _anchorX = _anchorX * 0.85 + clampedX * 0.15;
+        }
+    }
+
+    public ScrollStepCommand Step(long nowTickMs)
+    {
+        if (!_active && Math.Abs(_pendingDelta) < 0.5)
+        {
+            return default;
+        }
+
+        if (Math.Abs(_pendingDelta) >= 0.5)
+        {
+            double rawNorm = (_pendingDelta / 120.0) * ScrollDistancePerNotch;
+            double stepNorm = Math.Clamp(rawNorm, -MaxNormalizedStepPerTick, MaxNormalizedStepPerTick);
+            double consumedDelta = (stepNorm / ScrollDistancePerNotch) * 120.0;
+            _pendingDelta -= consumedDelta;
+            if (Math.Abs(_pendingDelta) < 0.5)
+            {
+                _pendingDelta = 0;
+            }
+
+            if (!_active)
+            {
+                _active = true;
+                double nextStart = Math.Clamp(RunwayAnchorY + stepNorm, RunwayMinY, RunwayMaxY);
+                _currentY = nextStart;
+                return new ScrollStepCommand(ScrollActionKind.BeginAndMove, _anchorX, RunwayAnchorY, nextStart);
+            }
+
+            double nextY = _currentY + stepNorm;
+            if (nextY < RunwayMinY || nextY > RunwayMaxY)
+            {
+                double edgeY = Math.Clamp(_currentY, RunwayMinY, RunwayMaxY);
+                double restartedY = Math.Clamp(RunwayAnchorY + stepNorm, RunwayMinY, RunwayMaxY);
+                _currentY = restartedY;
+                return new ScrollStepCommand(ScrollActionKind.ResetRunwayAndMove, _anchorX, edgeY, restartedY);
+            }
+
+            double prevY = _currentY;
+            _currentY = nextY;
+            return new ScrollStepCommand(ScrollActionKind.Move, _anchorX, prevY, nextY);
+        }
+
+        if (_active && nowTickMs - _lastDeltaTickMs >= IdleReleaseMs)
+        {
+            double endY = _currentY;
+            _active = false;
+            _currentY = RunwayAnchorY;
+            _pendingDelta = 0;
+            _idlePreStartDelta = 0;
+            return new ScrollStepCommand(ScrollActionKind.BrakeAndRelease, _anchorX, endY, endY);
+        }
+
+        return default;
+    }
+
+    public ScrollStepCommand? CancelActive()
+    {
+        _pendingDelta = 0;
+        _idlePreStartDelta = 0;
+        if (!_active)
+        {
+            return null;
+        }
+        double endY = _currentY;
+        _active = false;
+        _currentY = RunwayAnchorY;
+        return new ScrollStepCommand(ScrollActionKind.BrakeAndRelease, _anchorX, endY, endY);
     }
 }

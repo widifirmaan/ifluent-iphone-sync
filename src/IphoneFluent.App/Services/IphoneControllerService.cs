@@ -117,6 +117,13 @@ public sealed class IphoneControllerService : IAsyncDisposable
     private volatile bool _isScreenshotInProgress;
     private volatile bool _hasFirstVideoFrame;
     private volatile bool _autoUnlockInProgress;
+    private volatile bool _isExternallyLocked;
+    private volatile bool _isUnlockInProgress;
+    private volatile bool _isClipboardTransferActive;
+    private string _clipboardTransferTitle = string.Empty;
+    private string _clipboardTransferDetail = string.Empty;
+    private double _clipboardTransferPercent;
+    private int _pendingSyntheticPasteUp;
 
     public IphoneControllerService(DispatcherQueue uiDispatcher)
     {
@@ -133,12 +140,14 @@ public sealed class IphoneControllerService : IAsyncDisposable
         _orchestrator.PhaseChanged += OnOrchestratorPhaseChanged;
         _clipboardEngine.ItemSynced += OnClipboardEngineItemSynced;
         _clipboardEngine.SyncWarning += msg => RaiseLog($"[Clipboard] {msg}");
+        _clipboardEngine.TransferProgressChanged += OnClipboardTransferProgressChanged;
         _notifications.StatusChanged += RaiseStateChanged;
         _notifications.LogMessage += RaiseLog;
         _notifications.NewRealtimeNotificationReceived += OnRealtimeNotificationReceived;
         _notifications.NotificationDismissed += uid => _winNotifier.DismissToast(uid);
         _presenter.FrameSizeChanged += (_, size) =>
             RunOnUi(() => VideoSizeChanged?.Invoke(size));
+        _presenter.ExternalLockStateChanged += OnExternalBlackScreenChanged;
         _hidCommandWorkerTask = Task.Run(() => RunHidCommandWorkerAsync(_lifetimeCts.Token));
     }
 
@@ -163,10 +172,15 @@ public sealed class IphoneControllerService : IAsyncDisposable
     public bool IsMirrorStreamReady => _session is not null && _hasFirstVideoFrame && !_autoUnlockInProgress;
     public bool IsAudioForwardedToPc => _isAudioForwardedToPc;
     public bool IsScreenDimmed => _hid?.IsScreenDimmed ?? false;
-    public bool IsIphoneLocked => _hid?.IsLockedByController ?? false;
+    public bool IsIphoneLocked => (_hid?.IsLockedByController ?? false) || _isExternallyLocked;
+    public bool IsUnlocking => _autoUnlockInProgress || _isUnlockInProgress;
     public bool IsIphoneSilent => _isIphoneSilent;
     public bool IsScreenshotInProgress => _isScreenshotInProgress;
     public bool IsLandscape => _presenter.IsLandscape;
+    public bool IsClipboardTransferActive => _isClipboardTransferActive;
+    public string ClipboardTransferTitle => _clipboardTransferTitle;
+    public string ClipboardTransferDetail => _clipboardTransferDetail;
+    public double ClipboardTransferPercent => _clipboardTransferPercent;
 
     /// <summary>
     /// Toggles the iPhone silent switch (Consumer HID Mute 0x00E2) and persists the state.
@@ -195,41 +209,82 @@ public sealed class IphoneControllerService : IAsyncDisposable
         RotateAsync(_currentRotationDegrees is 90 or 270 ? RotationDirection.Left : RotationDirection.Right);
 
     /// <summary>
-    /// Lock when unlocked (PowerLock tap), wake when locked (Wake tap).
+    /// Lock when unlocked (PowerLock tap), wake and Auto-Unlock with saved PIN when locked
+    /// (whether locked via this controller or manually on the iPhone itself).
     /// </summary>
     public async Task ToggleLockAsync()
     {
-        if (_hid is not { } hid)
+        if (_hid is not { } hid || _isUnlockInProgress || _autoUnlockInProgress)
         {
             return;
         }
 
-        if (hid.IsLockedByController)
+        if (IsIphoneLocked)
         {
-            await SafeHidAsync(() => hid.PressButtonAsync(IndigoButtonKind.Wake, holdMs: 50, _lifetimeCts.Token))
-                .ConfigureAwait(false);
-            _presenter.SetPrivacyBlur(false);
-            if (_displaySession is { } disp)
-            {
-                try { await disp.RequestKeyframeAsync().ConfigureAwait(false); } catch { }
-            }
-            RaiseLog("[HID] Woke iPhone screen (unlock).");
-        }
-        else
-        {
+            _isUnlockInProgress = true;
             _presenter.SetPrivacyBlur(true);
-            await SafeHidAsync(async () =>
+            _presenter.SuppressExternalLockTransitions(suppressDetectMs: 9000, suppressClearMs: 9000);
+            RaiseStateChanged();
+            try
             {
-                if (await hid.LockScreenAsync(ct: _lifetimeCts.Token).ConfigureAwait(false))
+                string? udid = _session?.Device.Udid;
+                StoredDeviceRecord? pinRecord = !string.IsNullOrEmpty(udid) ? _vault.LoadDevice(udid) : null;
+                bool hasPin = pinRecord is not null && !pinRecord.NoPin && !string.IsNullOrWhiteSpace(pinRecord.Pin);
+
+                if (hasPin && pinRecord is not null)
                 {
-                    RaiseLog("[HID] Locked iPhone screen.");
+                    RaiseLog("[HID] Unlock requested — waking iPhone and running Auto-Unlock PIN...");
+                    await SafeHidAsync(() => hid.TryAutoUnlockWithPinAsync(
+                        pinRecord.Pin,
+                        pinRecord.NoPin,
+                        _lifetimeCts.Token,
+                        RaiseLog,
+                        allowRepeatAfterManualLock: true)).ConfigureAwait(false);
+                    try { await Task.Delay(320, _lifetimeCts.Token).ConfigureAwait(false); } catch (OperationCanceledException) { }
                 }
                 else
                 {
-                    _presenter.SetPrivacyBlur(false);
+                    RaiseLog("[HID] Unlock requested (no saved PIN) — waking iPhone and swiping up...");
+                    await SafeHidAsync(async () =>
+                    {
+                        await hid.PressButtonAsync(IndigoButtonKind.Wake, holdMs: 65, _lifetimeCts.Token).ConfigureAwait(false);
+                        await Task.Delay(650, _lifetimeCts.Token).ConfigureAwait(false);
+                        await hid.SwipeUnlockFromBottomAsync(_lifetimeCts.Token).ConfigureAwait(false);
+                    }).ConfigureAwait(false);
                 }
-            }).ConfigureAwait(false);
+
+                _isExternallyLocked = false;
+                hid.ClearLockState();
+                _presenter.ResetExternalLockState();
+                _presenter.SuppressExternalLockTransitions(suppressDetectMs: 1200);
+                _presenter.SetPrivacyBlur(false);
+                if (_displaySession is { } disp)
+                {
+                    try { await disp.RequestKeyframeAsync().ConfigureAwait(false); } catch { }
+                }
+            }
+            finally
+            {
+                _isUnlockInProgress = false;
+                RaiseStateChanged();
+            }
+            return;
         }
+
+        _presenter.SuppressExternalLockTransitions(suppressDetectMs: 2200, suppressClearMs: 2200);
+        _presenter.SetPrivacyBlur(true);
+        await SafeHidAsync(async () =>
+        {
+            if (await hid.LockScreenAsync(force: true, ct: _lifetimeCts.Token).ConfigureAwait(false))
+            {
+                _isExternallyLocked = false;
+                RaiseLog("[HID] Locked iPhone screen.");
+            }
+            else if (!_isExternallyLocked)
+            {
+                _presenter.SetPrivacyBlur(false);
+            }
+        }).ConfigureAwait(false);
         RaiseStateChanged();
     }
 
@@ -773,12 +828,12 @@ public sealed class IphoneControllerService : IAsyncDisposable
 
     public Task SendTouchNormalizedAsync(bool touching, double normX, double normY, bool isMove = false)
     {
-        if (_hid is null)
+        if (_hid is null || IsIphoneLocked || IsUnlocking)
         {
             return Task.CompletedTask;
         }
 
-        if (touching && _presenter.IsPrivacyBlurred)
+        if (touching && _presenter.IsPrivacyBlurred && !IsIphoneLocked)
         {
             _presenter.SetPrivacyBlur(false);
             RaiseStateChanged();
@@ -827,6 +882,68 @@ public sealed class IphoneControllerService : IAsyncDisposable
                 stepDelayMs: 12,
                 _lifetimeCts.Token,
                 pauseBeforeReleaseMs: 55);
+        });
+    }
+
+    public Task ExecuteScrollCommandAsync(ScrollStepCommand cmd)
+    {
+        if (_hid is null || IsIphoneLocked || IsUnlocking || cmd.Kind == ScrollActionKind.None)
+        {
+            return Task.CompletedTask;
+        }
+
+        var pFrom = HidController.MapNormalizedToIos(cmd.AnchorX, cmd.FromY, _currentRotationDegrees);
+        var pTo = HidController.MapNormalizedToIos(cmd.AnchorX, cmd.ToY, _currentRotationDegrees);
+        bool isPureMove = cmd.Kind == ScrollActionKind.Move;
+        long moveSeq = isPureMove ? Interlocked.Increment(ref _pendingTouchMoveSeq) : 0;
+
+        return EnqueueHidAsync(async () =>
+        {
+            if (isPureMove && moveSeq != Volatile.Read(ref _pendingTouchMoveSeq))
+            {
+                return;
+            }
+            if (_hid is not { } hid)
+            {
+                return;
+            }
+            _lastTouchX = pTo.X;
+            _lastTouchY = pTo.Y;
+            var ct = _lifetimeCts.Token;
+
+            switch (cmd.Kind)
+            {
+                case ScrollActionKind.BeginAndMove:
+                    await hid.SendTouchAsync(true, pFrom.X, pFrom.Y, ct).ConfigureAwait(false);
+                    await Task.Delay(8, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    break;
+
+                case ScrollActionKind.Move:
+                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    break;
+
+                case ScrollActionKind.ResetRunwayAndMove:
+                    await hid.SendTouchAsync(true, pFrom.X, pFrom.Y, ct).ConfigureAwait(false);
+                    await Task.Delay(18, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pFrom.X, pFrom.Y, ct).ConfigureAwait(false);
+                    await Task.Delay(16, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(false, pFrom.X, pFrom.Y, ct).ConfigureAwait(false);
+                    await Task.Delay(14, ct).ConfigureAwait(false);
+                    var pAnchor = HidController.MapNormalizedToIos(cmd.AnchorX, TrackpadScrollPlanner.RunwayAnchorY, _currentRotationDegrees);
+                    await hid.SendTouchAsync(true, pAnchor.X, pAnchor.Y, ct).ConfigureAwait(false);
+                    await Task.Delay(8, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    break;
+
+                case ScrollActionKind.BrakeAndRelease:
+                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    await Task.Delay(18, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    await Task.Delay(18, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(false, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    break;
+            }
         });
     }
 
@@ -912,17 +1029,47 @@ public sealed class IphoneControllerService : IAsyncDisposable
             return Task.CompletedTask;
         }
 
+        bool effectiveCmd = cmdPressed || ctrlPressed;
+        if (effectiveCmd && down && virtualKey == 0x56)
+        {
+            var sessionSnap = _session;
+            Interlocked.Exchange(ref _pendingSyntheticPasteUp, 1);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _clipboardEngine.PushCurrentPcClipboardToIphoneAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    RaiseLog($"[Clipboard] Paste sync skipped: {ex.Message}");
+                }
+                if (_isShuttingDown || !ReferenceEquals(_session, sessionSnap) || _hid is null) return;
+                await EnqueueHidAsync(async () =>
+                {
+                    if (_hid is not { } hid) return;
+                    if (shiftPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftShift, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
+                    await hid.SendKeyboardKeyAsync(HidController.KeyLeftGui, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
+                    if (altPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftAlt, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
+                    await hid.SendKeyboardKeyAsync(usage, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
+                    await hid.SendKeyboardKeyAsync(usage, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
+                    if (altPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftAlt, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
+                    await hid.SendKeyboardKeyAsync(HidController.KeyLeftGui, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
+                    if (shiftPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftShift, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
+                }).ConfigureAwait(false);
+            }, _lifetimeCts.Token);
+            return Task.CompletedTask;
+        }
+        if (!down && virtualKey == 0x56 && Interlocked.Exchange(ref _pendingSyntheticPasteUp, 0) == 1)
+        {
+            return Task.CompletedTask;
+        }
+
         return EnqueueHidAsync(async () =>
         {
             if (_hid is not { } hid)
             {
                 return;
-            }
-
-            bool effectiveCmd = cmdPressed || ctrlPressed;
-            if (effectiveCmd && down && virtualKey == 0x56)
-            {
-                await _clipboardEngine.PushCurrentPcClipboardToIphoneAsync().ConfigureAwait(false);
             }
 
             HidButtonState st = down ? HidButtonState.Down : HidButtonState.Up;
@@ -1662,8 +1809,13 @@ public sealed class IphoneControllerService : IAsyncDisposable
     private async Task AttachLiveServicesLocked(IphoneSession session, bool isWifiAutoUnlock, CancellationToken ct)
     {
         _hasFirstVideoFrame = false;
+        _isExternallyLocked = false;
+        _isUnlockInProgress = false;
         _session = session;
         _presenter.ResetStream(preservePrivacyBlur: true);
+        _presenter.SuppressExternalLockTransitions(suppressDetectMs: willAutoUnlockInitialPreviewSuppression(session, isWifiAutoUnlock) ? 6500 : 1200);
+
+        bool willAutoUnlockInitialPreviewSuppression(IphoneSession s, bool auto) => auto;
 
         try
         {
@@ -1709,6 +1861,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
                     _ = HandleDisplayStreamLostAsync(activeDisplay, msg);
                 }
             };
+            _ = Task.Run(() => RunDisplayLockMonitorLoopAsync(activeDisplay, _lifetimeCts.Token));
             if (_displaySession.AudioStartupError is { } audioErr)
             {
                 RaiseLog($"[Audio] CoreDevice audio stream unavailable: {audioErr}");
@@ -1738,7 +1891,9 @@ public sealed class IphoneControllerService : IAsyncDisposable
             finally
             {
                 _autoUnlockInProgress = false;
-                if (!(_hid?.IsLockedByController ?? false))
+                _presenter.ResetExternalLockState();
+                _presenter.SuppressExternalLockTransitions(suppressDetectMs: 900);
+                if (!IsIphoneLocked)
                 {
                     _presenter.SetPrivacyBlur(false);
                 }
@@ -1747,7 +1902,10 @@ public sealed class IphoneControllerService : IAsyncDisposable
         }
         else if (_displaySession is not null)
         {
-            _presenter.SetPrivacyBlur(false);
+            if (!_presenter.IsExternalBlackScreenLocked)
+            {
+                _presenter.SetPrivacyBlur(false);
+            }
             RaiseStateChanged();
         }
 
@@ -1865,6 +2023,8 @@ public sealed class IphoneControllerService : IAsyncDisposable
     {
         _hasFirstVideoFrame = false;
         _autoUnlockInProgress = false;
+        _isExternallyLocked = false;
+        _isUnlockInProgress = false;
         var displaySession = Interlocked.Exchange(ref _displaySession, null);
         var orientation = Interlocked.Exchange(ref _orientation, null);
         var hid = Interlocked.Exchange(ref _hid, null);
@@ -1980,6 +2140,52 @@ public sealed class IphoneControllerService : IAsyncDisposable
         RaiseStateChanged();
     }
 
+    private void OnExternalBlackScreenChanged(bool locked)
+    {
+        if (_isShuttingDown || _session is null || _autoUnlockInProgress || _isUnlockInProgress)
+        {
+            return;
+        }
+
+        if (locked)
+        {
+            if (!_isExternallyLocked)
+            {
+                _isExternallyLocked = true;
+                _presenter.SetPrivacyBlur(true);
+                RaiseLog("[Display] iPhone lock/screen off detected; privacy blur enabled.");
+                RaiseStateChanged();
+            }
+        }
+        else if (_isExternallyLocked || (_hid?.IsLockedByController ?? false))
+        {
+            _isExternallyLocked = false;
+            _hid?.ClearLockState();
+            _presenter.SetPrivacyBlur(false);
+            RaiseLog("[Display] Active iPhone screen resumed; privacy blur cleared.");
+            RaiseStateChanged();
+        }
+    }
+
+    private async Task RunDisplayLockMonitorLoopAsync(DisplayMediaStreamSession activeDisplay, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested && !_isShuttingDown && ReferenceEquals(_displaySession, activeDisplay))
+            {
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+                if (!ReferenceEquals(_displaySession, activeDisplay) || _isShuttingDown)
+                {
+                    break;
+                }
+                _presenter.PollBlackScreenCheck();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
     private void OnAudioAccessUnitReceived(AudioAccessUnit au) =>
         _audioPresenter.SubmitEncodedPacket(au.SequenceNumber, au.Payload);
 
@@ -2027,6 +2233,28 @@ public sealed class IphoneControllerService : IAsyncDisposable
         {
             RaiseLog($"[ANCS] Windows notification forward failed: {err}");
         }
+    }
+
+    private void OnClipboardTransferProgressChanged(ClipboardTransferProgress p)
+    {
+        if (!p.IsActive || p.TotalBytes <= 0)
+        {
+            if (!_isClipboardTransferActive) return;
+            _isClipboardTransferActive = false;
+            _clipboardTransferTitle = string.Empty;
+            _clipboardTransferDetail = string.Empty;
+            _clipboardTransferPercent = 0;
+            RaiseStateChanged();
+            return;
+        }
+
+        double pct = Math.Clamp(p.BytesTransferred * 100.0 / p.TotalBytes, 0, 100);
+        string verb = p.Direction == ClipboardTransferDirection.UploadToIphone ? "Uploading" : "Downloading";
+        _clipboardTransferTitle = $"{verb} {p.FileName}";
+        _clipboardTransferDetail = $"{p.BytesTransferred / (1024.0 * 1024.0):F2} / {p.TotalBytes / (1024.0 * 1024.0):F2} MB";
+        _clipboardTransferPercent = pct;
+        _isClipboardTransferActive = true;
+        RaiseStateChanged();
     }
 
     private void OnClipboardEngineItemSynced(ClipboardHistoryEntry entry)
