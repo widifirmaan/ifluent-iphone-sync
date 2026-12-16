@@ -289,10 +289,15 @@ public sealed class ClipboardEngineTests : IDisposable
         uint seq = 10;
         var bridge = new WindowsClipboardBridge(_ => Task.CompletedTask, () => seq);
 
-        bridge.BeginSelfWrite();
+        // Failed write (seq unchanged) must NOT suppress the user's current clipboard sequence.
+        uint failedBefore = bridge.BeginSelfWrite();
+        bridge.EndSelfWrite(failedBefore);
+        Assert.False(bridge.IsSuppressedSelfEvent());
+
+        uint okBefore = bridge.BeginSelfWrite();
         Assert.True(bridge.IsSuppressedSelfEvent());
         seq = 11;
-        bridge.EndSelfWrite();
+        bridge.EndSelfWrite(okBefore);
 
         Assert.True(bridge.IsSuppressedSelfEvent());
         seq = 12; // Immediate user copy right after iPhone sync!
@@ -305,6 +310,38 @@ public sealed class ClipboardEngineTests : IDisposable
 
         Assert.True(ImageTranscoder.IsPngSignature([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]));
         Assert.False(ImageTranscoder.IsPngSignature([0xFF, 0xD8, 0xFF, 0xE0]));
+    }
+
+    [Fact]
+    public void ClipboardSyncEngine_AddHistory_StripsLargeRawPayloadAndInsertsBeforeItemSynced()
+    {
+        var bridge = new WindowsClipboardBridge(_ => Task.CompletedTask);
+        var inbox = new ClipboardInboxWriter(_tempDir);
+        var engine = new ClipboardSyncEngine(bridge, inbox);
+
+        int countWhenEventFired = -1;
+        int eventPayloadLen = -1;
+        engine.ItemSynced += e =>
+        {
+            countWhenEventFired = engine.History.Count;
+            eventPayloadLen = e.RawPayload.Length;
+        };
+
+        var bigEntry = new ClipboardHistoryEntry(
+            Guid.NewGuid(),
+            ClipboardOrigin.Pc,
+            ClipboardContentKind.Image,
+            "large-shot.png",
+            "512.0 KB",
+            new byte[512 * 1024],
+            null,
+            PasteboardUtis.Png,
+            DateTimeOffset.UtcNow);
+        engine.AddHistory(bigEntry);
+
+        Assert.Equal(1, countWhenEventFired);
+        Assert.Equal(512 * 1024, eventPayloadLen);
+        Assert.Empty(engine.History[0].RawPayload);
     }
 
     private static async Task<(long? ChangeCount, List<string>? Types, string? Suggested, string? Filename, string? UrlName)> CaptureLoopbackSetAsync(

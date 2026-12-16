@@ -190,7 +190,7 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
             try { await Task.WhenAny(_keepaliveTask, Task.Delay(200)).ConfigureAwait(false); } catch { }
             _keepaliveTask = null;
         }
-        try { uploadCtsToDispose?.Dispose(); } catch { }
+        // uploadCtsToDispose is disposed by its owning Task.Run finally block so active linked tokens never hit ODE.
         try { ctsToDispose?.Dispose(); } catch { }
     }
 
@@ -396,6 +396,7 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
         if (_rpcClient is null && _session is null) return;
         long gen = Interlocked.Increment(ref _localChangeGeneration);
 
+        CancellationTokenSource localCts;
         CancellationToken uploadToken;
         CancellationTokenSource? prevUploadCts;
         lock (_ctsLock)
@@ -404,8 +405,9 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
             prevUploadCts = _localUploadCts;
             try
             {
-                _localUploadCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token);
-                uploadToken = _localUploadCts.Token;
+                localCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token);
+                _localUploadCts = localCts;
+                uploadToken = localCts.Token;
             }
             catch (ObjectDisposedException)
             {
@@ -413,14 +415,13 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
             }
         }
         try { prevUploadCts?.Cancel(); } catch { }
-        try { prevUploadCts?.Dispose(); } catch { }
 
         _ = Task.Run(async () =>
         {
-            if (uploadToken.IsCancellationRequested) return;
             bool lockTaken = false;
             try
             {
+                if (uploadToken.IsCancellationRequested) return;
                 await _localSyncLock.WaitAsync(uploadToken).ConfigureAwait(false);
                 lockTaken = true;
                 await Task.Delay(55, uploadToken).ConfigureAwait(false);
@@ -449,6 +450,14 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
                 {
                     try { _localSyncLock.Release(); } catch (ObjectDisposedException) { }
                 }
+                lock (_ctsLock)
+                {
+                    if (ReferenceEquals(_localUploadCts, localCts))
+                    {
+                        _localUploadCts = null;
+                    }
+                }
+                try { localCts.Dispose(); } catch { }
             }
         });
     }
@@ -707,7 +716,10 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
                         }
                         else
                         {
-                            var snap = await rpc.PullAsync(PasteboardDataPolicy.Threshold(InlineThresholdBytes), ct: ct)
+                            var snap = await rpc.PullAsync(
+                                    PasteboardDataPolicy.Threshold(InlineThresholdBytes),
+                                    ct: ct,
+                                    timeout: TimeSpan.FromSeconds(6))
                                 .ConfigureAwait(false);
                             await ProcessIncomingIphoneSnapshotAsync(snap, ct).ConfigureAwait(false);
                         }
@@ -1270,17 +1282,33 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
         return null;
     }
 
-    private void AddHistory(ClipboardHistoryEntry entry)
+    private const int MaxHistoryPayloadBytesPerItem = 256 * 1024;
+    private const long MaxHistoryTotalPayloadBytes = 4L * 1024 * 1024;
+
+    internal void AddHistory(ClipboardHistoryEntry entry)
     {
-        ItemSynced?.Invoke(entry);
+        var stored = entry.RawPayload.Length > MaxHistoryPayloadBytesPerItem
+            ? entry with { RawPayload = [] }
+            : entry;
+
         lock (History)
         {
-            History.Insert(0, entry);
+            History.Insert(0, stored);
             while (History.Count > MaxHistoryItems)
             {
                 History.RemoveAt(History.Count - 1);
             }
+            long totalPayload = 0;
+            for (int i = 0; i < History.Count; i++)
+            {
+                totalPayload += History[i].RawPayload.Length;
+                if (totalPayload > MaxHistoryTotalPayloadBytes && History[i].RawPayload.Length > 0)
+                {
+                    History[i] = History[i] with { RawPayload = [] };
+                }
+            }
         }
+        ItemSynced?.Invoke(entry);
     }
 
     private static string TruncatePreview(string s)

@@ -541,7 +541,7 @@ public sealed class WindowsClipboardBridge
 
     public async Task SetTextAsync(string text)
     {
-        BeginSelfWrite();
+        uint seqBefore = BeginSelfWrite();
         try
         {
             if (await TryWriteWin32WithRetryAsync(() => WriteWin32TextLocked(text)).ConfigureAwait(false))
@@ -564,13 +564,13 @@ public sealed class WindowsClipboardBridge
         }
         finally
         {
-            EndSelfWrite();
+            EndSelfWrite(seqBefore);
         }
     }
 
     public async Task SetBitmapAsync(byte[] pngBytes)
     {
-        BeginSelfWrite();
+        uint seqBefore = BeginSelfWrite();
         try
         {
             if (await TryWriteWin32WithRetryAsync(() => WriteWin32PngLocked(pngBytes, clearFirst: true)).ConfigureAwait(false))
@@ -591,14 +591,14 @@ public sealed class WindowsClipboardBridge
         }
         finally
         {
-            EndSelfWrite();
+            EndSelfWrite(seqBefore);
         }
     }
 
     public async Task SetFileAsync(string localFilePath, byte[]? optionalPreviewPngBytes = null)
     {
         if (!File.Exists(localFilePath)) return;
-        BeginSelfWrite();
+        uint seqBefore = BeginSelfWrite();
         try
         {
             bool winRtOk = false;
@@ -646,7 +646,7 @@ public sealed class WindowsClipboardBridge
         }
         finally
         {
-            EndSelfWrite();
+            EndSelfWrite(seqBefore);
         }
     }
 
@@ -802,16 +802,21 @@ public sealed class WindowsClipboardBridge
         }
     }
 
-    internal void BeginSelfWrite()
+    internal uint BeginSelfWrite()
     {
+        uint seqBefore = _sequenceProvider();
         Interlocked.Increment(ref _selfWriteInProgress);
+        return seqBefore;
     }
 
-    internal void EndSelfWrite()
+    internal void EndSelfWrite(uint seqBefore)
     {
-        uint seq = _sequenceProvider();
-        Interlocked.Exchange(ref _selfWrittenSeq, seq > 0 ? seq : -1);
-        Interlocked.Exchange(ref _selfWriteCompletedAtMs, Environment.TickCount64);
+        uint seqAfter = _sequenceProvider();
+        if (seqAfter > 0 && seqAfter != seqBefore)
+        {
+            Interlocked.Exchange(ref _selfWrittenSeq, seqAfter);
+            Interlocked.Exchange(ref _selfWriteCompletedAtMs, Environment.TickCount64);
+        }
         Interlocked.Decrement(ref _selfWriteInProgress);
     }
 

@@ -123,7 +123,9 @@ public sealed class IphoneControllerService : IAsyncDisposable
     private string _clipboardTransferTitle = string.Empty;
     private string _clipboardTransferDetail = string.Empty;
     private double _clipboardTransferPercent;
-    private int _pendingSyntheticPasteUp;
+    private int _pendingSyntheticPasteUps;
+    private long _syntheticPasteGeneration;
+    private volatile bool _isCtrlHeldOnPc;
 
     public IphoneControllerService(DispatcherQueue uiDispatcher)
     {
@@ -1022,6 +1024,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
         byte usage;
         if (isCtrlVk)
         {
+            _isCtrlHeldOnPc = down;
             usage = HidController.KeyLeftGui;
         }
         else if (!HidController.TryMapVirtualKeyToHidUsage(virtualKey, out usage))
@@ -1033,36 +1036,61 @@ public sealed class IphoneControllerService : IAsyncDisposable
         if (effectiveCmd && down && virtualKey == 0x56)
         {
             var sessionSnap = _session;
-            Interlocked.Exchange(ref _pendingSyntheticPasteUp, 1);
+            long pasteGen = Interlocked.Increment(ref _syntheticPasteGeneration);
+            Interlocked.Increment(ref _pendingSyntheticPasteUps);
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await _clipboardEngine.PushCurrentPcClipboardToIphoneAsync().ConfigureAwait(false);
+                    await _clipboardEngine.PushCurrentPcClipboardToIphoneAsync()
+                        .WaitAsync(TimeSpan.FromSeconds(5), _lifetimeCts.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    RaiseLog("[Clipboard] Auto-paste skipped: upload still in progress after 5s. Press Ctrl+V once upload finishes.");
+                    return;
                 }
                 catch (Exception ex)
                 {
                     RaiseLog($"[Clipboard] Paste sync skipped: {ex.Message}");
                 }
-                if (_isShuttingDown || !ReferenceEquals(_session, sessionSnap) || _hid is null) return;
+                if (_isShuttingDown ||
+                    !ReferenceEquals(_session, sessionSnap) ||
+                    _hid is null ||
+                    pasteGen != Volatile.Read(ref _syntheticPasteGeneration))
+                {
+                    return;
+                }
                 await EnqueueHidAsync(async () =>
                 {
-                    if (_hid is not { } hid) return;
+                    if (_hid is not { } hid || pasteGen != Volatile.Read(ref _syntheticPasteGeneration)) return;
                     if (shiftPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftShift, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
                     await hid.SendKeyboardKeyAsync(HidController.KeyLeftGui, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
                     if (altPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftAlt, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
                     await hid.SendKeyboardKeyAsync(usage, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
                     await hid.SendKeyboardKeyAsync(usage, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
                     if (altPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftAlt, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
-                    await hid.SendKeyboardKeyAsync(HidController.KeyLeftGui, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
+                    if (!_isCtrlHeldOnPc)
+                    {
+                        await hid.SendKeyboardKeyAsync(HidController.KeyLeftGui, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
+                    }
                     if (shiftPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftShift, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
                 }).ConfigureAwait(false);
             }, _lifetimeCts.Token);
             return Task.CompletedTask;
         }
-        if (!down && virtualKey == 0x56 && Interlocked.Exchange(ref _pendingSyntheticPasteUp, 0) == 1)
+        if (!down && virtualKey == 0x56)
         {
-            return Task.CompletedTask;
+            while (true)
+            {
+                int cur = Volatile.Read(ref _pendingSyntheticPasteUps);
+                if (cur <= 0) break;
+                if (Interlocked.CompareExchange(ref _pendingSyntheticPasteUps, cur - 1, cur) == cur)
+                {
+                    return Task.CompletedTask;
+                }
+            }
         }
 
         return EnqueueHidAsync(async () =>

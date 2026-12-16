@@ -817,7 +817,8 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
     public async Task<PasteboardSnapshot> PullAsync(
         PasteboardDataPolicy? policy = null,
         string pasteboardName = GeneralPasteboard,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        TimeSpan? timeout = null)
     {
         var req = XpcObject.Dict(new Dictionary<string, XpcObject>(StringComparer.Ordinal)
         {
@@ -826,7 +827,7 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
             ["dataPolicy"] = (policy ?? PasteboardDataPolicy.AllResolved).ToXpc()
         });
         await _xpc.SendObjectAsync(req, expectReply: true, ct).ConfigureAwait(false);
-        var reply = await _xpc.ReceiveAsync(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+        var reply = await _xpc.ReceiveAsync(timeout ?? TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
         ThrowIfServiceError(reply);
         return PasteboardSnapshot.Parse(reply);
     }

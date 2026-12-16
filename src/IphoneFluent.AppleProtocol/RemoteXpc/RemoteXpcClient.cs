@@ -545,7 +545,7 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
                 onProgress?.Invoke(offset, payload.Length);
             }
         }
-        catch (Exception ex) when (offset > 0)
+        catch (Exception ex) when (offset > 0 || ex is IOException or System.Net.Sockets.SocketException or ObjectDisposedException)
         {
             MarkFaulted(ex);
             throw;
