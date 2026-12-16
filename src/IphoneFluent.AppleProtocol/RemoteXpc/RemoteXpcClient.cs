@@ -1,0 +1,813 @@
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using IphoneFluent.AppleProtocol.Plist;
+
+namespace IphoneFluent.AppleProtocol.RemoteXpc;
+
+/// <summary>
+/// Full HTTP/2 + XPC framing client compatible with Apple remoted, CoreDevice services,
+/// cryptexd, and RemotePairing over RemoteXPC.
+/// </summary>
+public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
+{
+    public const uint RootChannel = 1;
+    public const uint ReplyChannel = 3;
+    private const long DefaultWindow = 65535;
+    private const int MaxFramePayload = 16384;
+
+    private readonly Stream _stream;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly SemaphoreSlim _readLock = new(1, 1);
+    private readonly object _stateLock = new();
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly Dictionary<uint, Queue<byte[]>> _streamQueues = new();
+    private readonly Dictionary<uint, List<TaskCompletionSource>> _dataWaiters = new();
+    private readonly List<TaskCompletionSource> _windowWaiters = new();
+    private readonly Dictionary<uint, List<byte>> _partialXpc = new();
+    private readonly Dictionary<uint, long> _streamSendWindows = new();
+    private readonly HashSet<uint> _finishedFileTransferStreams = new();
+    private readonly Dictionary<long, TaskCompletionSource<bool>> _pingAckWaiters = new();
+    private readonly List<byte> _recvBuffer = new();
+    private readonly byte[] _readScratch = new byte[16384];
+
+    private long _connSendWindow = DefaultWindow;
+    private long _peerInitialWindow = DefaultWindow;
+    private ulong _rootMessageId = 1;
+    private long _nextPingToken = 1;
+    private uint _nextOutboundFileStream = 5;
+    private int _pumpStarted;
+    private Task? _pumpTask;
+    private Exception? _faultException;
+    private long _pingAcksSent;
+    private long _windowUpdatesSent;
+    private bool _disposed;
+
+    public RemoteXpcClient(Stream stream)
+    {
+        _stream = stream;
+    }
+
+    public bool IsFaulted => Volatile.Read(ref _faultException) is not null;
+    public string? FaultReason => _faultException?.Message;
+    public long PingAcksSent => Interlocked.Read(ref _pingAcksSent);
+    public long WindowUpdatesSent => Interlocked.Read(ref _windowUpdatesSent);
+
+    /// <summary>
+    /// Starts a dedicated background HTTP/2 reader loop so incoming PINGs, SETTINGS,
+    /// WINDOW_UPDATEs, GOAWAYs, and server XPC messages are handled continuously even when
+    /// no caller is actively blocked in ReceiveAsync.
+    /// </summary>
+    public void StartBackgroundPump()
+    {
+        if (_disposed || Interlocked.CompareExchange(ref _pumpStarted, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _pumpTask = Task.Run(BackgroundPumpLoopAsync);
+    }
+
+    public async Task SendPingAsync(CancellationToken ct = default)
+    {
+        byte[] opaque = new byte[8];
+        BinaryPrimitives.WriteInt64LittleEndian(opaque, Environment.TickCount64);
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ThrowIfFaulted();
+            await _stream.WriteAsync(Http2Codec.SerializePing(opaque, flags: 0x00), ct).ConfigureAwait(false);
+            await _stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Sends an HTTP/2 PING and waits for the peer's PING ACK (requires background pump running),
+    /// acting as a deterministic TCP RTT barrier so prior one-way XPC frames have landed at iOS.
+    /// Returns measured round-trip time in milliseconds, or null when pump is inactive or timed out.
+    /// </summary>
+    public async Task<long?> PingAndMeasureRttMsAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        if (_disposed || IsFaulted || Volatile.Read(ref _pumpStarted) == 0)
+        {
+            return null;
+        }
+
+        long token = Interlocked.Increment(ref _nextPingToken);
+        byte[] opaque = new byte[8];
+        BinaryPrimitives.WriteInt64LittleEndian(opaque, token);
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        lock (_stateLock)
+        {
+            if (_faultException is not null || _disposed)
+            {
+                return null;
+            }
+            _pingAckWaiters[token] = tcs;
+        }
+
+        long startTick = Environment.TickCount64;
+        try
+        {
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                ThrowIfFaulted();
+                await _stream.WriteAsync(Http2Codec.SerializePing(opaque, flags: 0x00), ct).ConfigureAwait(false);
+                await _stream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(timeout);
+            bool acked = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            return acked ? Math.Max(0, Environment.TickCount64 - startTick) : null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                _pingAckWaiters.Remove(token);
+            }
+        }
+    }
+
+    public async Task DoHandshakeAsync(CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await _stream.WriteAsync(Http2Codec.ClientPreface, ct).ConfigureAwait(false);
+            await _stream.WriteAsync(Http2Codec.SerializeSettings([
+                new Http2Setting(Http2SettingId.MaxConcurrentStreams, 100),
+                new Http2Setting(Http2SettingId.InitialWindowSize, 1048576)
+            ]), ct).ConfigureAwait(false);
+            await _stream.WriteAsync(Http2Codec.SerializeWindowUpdate(0, 983041), ct).ConfigureAwait(false);
+            await _stream.WriteAsync(Http2Codec.SerializeHeaders(RootChannel), ct).ConfigureAwait(false);
+
+            var initEmptyDict = new XpcMessage(XpcFlags.AlwaysSet, _rootMessageId, XpcObject.Dict()).Encode();
+            await SendHttp2DataWithWriteLockAsync(RootChannel, initEmptyDict, false, ct).ConfigureAwait(false);
+
+            await _stream.WriteAsync(Http2Codec.SerializeHeaders(ReplyChannel), ct).ConfigureAwait(false);
+            var replyInit = new XpcMessage(XpcFlags.InitHandshake | XpcFlags.AlwaysSet, _rootMessageId, null).Encode();
+            await SendHttp2DataWithWriteLockAsync(ReplyChannel, replyInit, false, ct).ConfigureAwait(false);
+
+            var weirdInit = new XpcMessage(XpcFlags.InitPostData, _rootMessageId, null).Encode();
+            await SendHttp2DataWithWriteLockAsync(RootChannel, weirdInit, false, ct).ConfigureAwait(false);
+            await _stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task SendDeviceHandshakeAsync(CancellationToken ct = default)
+    {
+        const ulong RemoteXpcVersionFlags = 0x0100_0000_0000_0006;
+        var obj = XpcObject.Dict(new Dictionary<string, XpcObject>(StringComparer.Ordinal)
+        {
+            ["MessageType"] = XpcObject.String("Handshake"),
+            ["MessagingProtocolVersion"] = XpcObject.UInt64(7),
+            ["UUID"] = XpcObject.Uuid(Guid.NewGuid()),
+            ["Properties"] = XpcObject.Dict(new Dictionary<string, XpcObject>(StringComparer.Ordinal)
+            {
+                ["RemoteXPCVersionFlags"] = XpcObject.UInt64(RemoteXpcVersionFlags),
+                ["SensitivePropertiesVisible"] = XpcObject.Bool(true)
+            }),
+            ["Services"] = XpcObject.Dict()
+        });
+        await SendObjectAsync(obj, expectReply: false, ct).ConfigureAwait(false);
+    }
+
+    public async Task SendObjectAsync(XpcObject obj, bool expectReply = true, CancellationToken ct = default)
+    {
+        var flags = XpcFlags.DataFlag | XpcFlags.AlwaysSet;
+        if (expectReply)
+        {
+            flags |= XpcFlags.WantingReply;
+        }
+        byte[] payload = new XpcMessage(flags, _rootMessageId, obj).Encode();
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ThrowIfFaulted();
+            await SendHttp2DataWithWriteLockAsync(RootChannel, payload, endStream: false, ct).ConfigureAwait(false);
+            await _stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<PlistValue> ReceiveAsync(TimeSpan? timeout = null, CancellationToken ct = default)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout ?? TimeSpan.FromSeconds(30));
+        return await ReceiveFromChannelAsync(ReplyChannel, cts.Token).ConfigureAwait(false);
+    }
+
+    public Task<PlistValue> ReceiveRootAsync(CancellationToken ct = default) =>
+        ReceiveFromChannelAsync(RootChannel, ct);
+
+    public async Task SendFileTransferAsync(
+        ulong transferId,
+        ReadOnlyMemory<byte> data,
+        Action<int, int>? onProgress = null,
+        CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ThrowIfFaulted();
+            uint streamId = _nextOutboundFileStream;
+            _nextOutboundFileStream += 2;
+            lock (_stateLock)
+            {
+                _finishedFileTransferStreams.Add(streamId);
+            }
+
+            await _stream.WriteAsync(Http2Codec.SerializeHeaders(streamId), ct).ConfigureAwait(false);
+            byte[] preamble = new XpcMessage(XpcFlags.FileTxStreamRequest | XpcFlags.AlwaysSet, transferId, null).Encode();
+            await SendHttp2DataWithWriteLockAsync(streamId, preamble, endStream: false, ct).ConfigureAwait(false);
+
+            int total = data.Length;
+            onProgress?.Invoke(0, total);
+
+            if (total > 0)
+            {
+                const int chunkSize = 64 * 1024;
+                int sent = 0;
+                while (sent < total)
+                {
+                    int take = Math.Min(chunkSize, total - sent);
+                    await SendHttp2DataWithWriteLockAsync(streamId, data.Slice(sent, take).ToArray(), endStream: false, ct)
+                        .ConfigureAwait(false);
+                    sent += take;
+                    onProgress?.Invoke(sent, total);
+                }
+            }
+
+            await SendHttp2DataWithWriteLockAsync(streamId, [], endStream: true, ct).ConfigureAwait(false);
+            await _stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async IAsyncEnumerable<byte[]> ReadFileChunksAsync(
+        long totalSize,
+        uint fileIndex,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        uint streamId = (fileIndex + 1) * 2;
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ThrowIfFaulted();
+            await _stream.WriteAsync(Http2Codec.SerializeHeaders(streamId), ct).ConfigureAwait(false);
+            byte[] openWrapper = new XpcMessage(XpcFlags.AlwaysSet | XpcFlags.FileTxStreamResponse, 0, null).Encode();
+            await SendHttp2DataWithWriteLockAsync(streamId, openWrapper, endStream: false, ct).ConfigureAwait(false);
+            await _stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+
+        long got = 0;
+        while (got < totalSize)
+        {
+            byte[] chunk = await ReadRawStreamChunkAsync(streamId, ct).ConfigureAwait(false);
+            ReadOnlyMemory<byte> slice = StripXpcWrapperPrefix(chunk, out bool stripped);
+            if (stripped && slice.Length == 0)
+            {
+                continue;
+            }
+            if (slice.Length == 0)
+            {
+                continue;
+            }
+            got += slice.Length;
+            yield return slice.ToArray();
+        }
+    }
+
+    private async Task<PlistValue> ReceiveFromChannelAsync(uint channel, CancellationToken ct)
+    {
+        while (true)
+        {
+            if (TryDequeueXpcMessage(channel, out var xpcMsg))
+            {
+                if (xpcMsg!.Body is null)
+                {
+                    continue;
+                }
+                if (xpcMsg.Body.Kind == XpcKind.Dictionary && xpcMsg.Body.DictValue!.Count == 0)
+                {
+                    continue;
+                }
+                return xpcMsg.Body.ToPlist();
+            }
+
+            byte[] chunk = await ReadRawStreamChunkAsync(channel, ct).ConfigureAwait(false);
+            if (!_partialXpc.TryGetValue(channel, out var buf))
+            {
+                buf = new List<byte>();
+                _partialXpc[channel] = buf;
+            }
+            buf.AddRange(chunk);
+        }
+    }
+
+    private bool TryDequeueXpcMessage(uint channel, out XpcMessage? message)
+    {
+        message = null;
+        if (!_partialXpc.TryGetValue(channel, out var buf) || buf.Count == 0)
+        {
+            return false;
+        }
+        if (XpcMessage.TryDecode(CollectionsMarshal.AsSpan(buf), out message, out int consumed))
+        {
+            buf.RemoveRange(0, consumed);
+            return true;
+        }
+        return false;
+    }
+
+    private async Task<byte[]> ReadRawStreamChunkAsync(uint streamId, CancellationToken ct)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            TaskCompletionSource? waiterTcs = null;
+            List<TaskCompletionSource>? waiterList = null;
+            lock (_stateLock)
+            {
+                if (_streamQueues.TryGetValue(streamId, out var q) && q.Count > 0)
+                {
+                    return q.Dequeue();
+                }
+
+                ThrowIfFaultedLocked();
+
+                if (Volatile.Read(ref _pumpStarted) != 0)
+                {
+                    if (!_dataWaiters.TryGetValue(streamId, out waiterList))
+                    {
+                        waiterList = new List<TaskCompletionSource>();
+                        _dataWaiters[streamId] = waiterList;
+                    }
+                    waiterTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    waiterList.Add(waiterTcs);
+                }
+            }
+
+            if (waiterTcs is not null)
+            {
+                try
+                {
+                    await waiterTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (!waiterTcs.Task.IsCompleted && waiterList is not null)
+                    {
+                        lock (_stateLock)
+                        {
+                            waiterList.Remove(waiterTcs);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            await _readLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                lock (_stateLock)
+                {
+                    if (_streamQueues.TryGetValue(streamId, out var q) && q.Count > 0)
+                    {
+                        return q.Dequeue();
+                    }
+                    ThrowIfFaultedLocked();
+                }
+
+                if (Volatile.Read(ref _pumpStarted) == 0)
+                {
+                    await PumpSingleFrameAsync(ct).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _readLock.Release();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Caller holds _writeLock on entry and still holds it on return (temporarily releasing only if blocked on HTTP/2 flow control).
+    /// </summary>
+    private async Task SendHttp2DataWithWriteLockAsync(uint streamId, byte[] payload, bool endStream, CancellationToken ct)
+    {
+        if (payload.Length == 0)
+        {
+            byte[] emptyFrame = Http2Codec.SerializeData(streamId, [], endStream);
+            await _stream.WriteAsync(emptyFrame, ct).ConfigureAwait(false);
+            return;
+        }
+
+        int offset = 0;
+        while (offset < payload.Length)
+        {
+            int take = Math.Min(MaxFramePayload, payload.Length - offset);
+            bool hasWindow;
+            TaskCompletionSource? winTcs = null;
+            lock (_stateLock)
+            {
+                ThrowIfFaultedLocked();
+                hasWindow = _connSendWindow >= take && GetStreamSendWindowLocked(streamId) >= take;
+                if (!hasWindow && Volatile.Read(ref _pumpStarted) != 0)
+                {
+                    winTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _windowWaiters.Add(winTcs);
+                }
+            }
+
+            if (!hasWindow)
+            {
+                await _stream.FlushAsync(ct).ConfigureAwait(false);
+                _writeLock.Release();
+                try
+                {
+                    if (winTcs is not null)
+                    {
+                        try
+                        {
+                            await winTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            if (!winTcs.Task.IsCompleted)
+                            {
+                                lock (_stateLock)
+                                {
+                                    _windowWaiters.Remove(winTcs);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        await _readLock.WaitAsync(ct).ConfigureAwait(false);
+                        try
+                        {
+                            await PumpSingleFrameAsync(ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            _readLock.Release();
+                        }
+                    }
+                }
+                finally
+                {
+                    await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+                }
+                continue;
+            }
+
+            bool isLast = endStream && (offset + take == payload.Length);
+            byte[] frame = Http2Codec.SerializeData(streamId, payload.AsSpan(offset, take), isLast);
+            await _stream.WriteAsync(frame, ct).ConfigureAwait(false);
+
+            lock (_stateLock)
+            {
+                _connSendWindow -= take;
+                _streamSendWindows[streamId] = GetStreamSendWindowLocked(streamId) - take;
+            }
+            offset += take;
+        }
+    }
+
+    private long GetStreamSendWindowLocked(uint streamId)
+    {
+        if (!_streamSendWindows.TryGetValue(streamId, out long win))
+        {
+            win = _peerInitialWindow;
+            _streamSendWindows[streamId] = win;
+        }
+        return win;
+    }
+
+    private async Task BackgroundPumpLoopAsync()
+    {
+        try
+        {
+            while (!_disposeCts.IsCancellationRequested)
+            {
+                await _readLock.WaitAsync(_disposeCts.Token).ConfigureAwait(false);
+                try
+                {
+                    await PumpSingleFrameAsync(_disposeCts.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _readLock.Release();
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            MarkFaulted(ex);
+        }
+    }
+
+    private async Task PumpSingleFrameAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (true)
+            {
+                if (Http2Codec.TryParseFrame(CollectionsMarshal.AsSpan(_recvBuffer), out var frame, out int consumed))
+                {
+                    _recvBuffer.RemoveRange(0, consumed);
+                    await HandleInboundFrameAsync(frame!, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                int n = await _stream.ReadAsync(_readScratch, ct).ConfigureAwait(false);
+                if (n == 0)
+                {
+                    throw new EndOfStreamException("RemoteXPC HTTP/2 transport closed by iPhone.");
+                }
+                _recvBuffer.AddRange(_readScratch.AsSpan(0, n));
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            MarkFaulted(ex);
+            throw;
+        }
+    }
+
+    private async Task HandleInboundFrameAsync(Http2Frame frame, CancellationToken ct)
+    {
+        switch (frame)
+        {
+            case Http2Frame.SettingsFrame sf when (sf.Flags & 0x01) == 0:
+                lock (_stateLock)
+                {
+                    foreach (var s in sf.Settings)
+                    {
+                        if (s.Id == Http2SettingId.InitialWindowSize)
+                        {
+                            long delta = (long)s.Value - _peerInitialWindow;
+                            _peerInitialWindow = s.Value;
+                            foreach (uint sid in _streamSendWindows.Keys.ToList())
+                            {
+                                _streamSendWindows[sid] += delta;
+                            }
+                        }
+                    }
+                    WakeWaitersLocked(_windowWaiters);
+                }
+                await WriteFrameDirectAsync(Http2Codec.SerializeSettings([], flags: 0x01, streamId: sf.StreamId), ct)
+                    .ConfigureAwait(false);
+                break;
+
+            case Http2Frame.PingFrame pf when (pf.Flags & 0x01) == 0:
+                await WriteFrameDirectAsync(Http2Codec.SerializePing(pf.OpaqueData, flags: 0x01), ct)
+                    .ConfigureAwait(false);
+                Interlocked.Increment(ref _pingAcksSent);
+                break;
+
+            case Http2Frame.PingFrame pf when (pf.Flags & 0x01) != 0:
+                if (pf.OpaqueData.Length == 8)
+                {
+                    long token = BinaryPrimitives.ReadInt64LittleEndian(pf.OpaqueData);
+                    lock (_stateLock)
+                    {
+                        if (_pingAckWaiters.Remove(token, out var waiter))
+                        {
+                            waiter.TrySetResult(true);
+                        }
+                    }
+                }
+                break;
+
+            case Http2Frame.WindowUpdateFrame wu:
+                lock (_stateLock)
+                {
+                    if (wu.StreamId == 0)
+                    {
+                        _connSendWindow += wu.IncrementSize;
+                    }
+                    else
+                    {
+                        _streamSendWindows[wu.StreamId] = GetStreamSendWindowLocked(wu.StreamId) + wu.IncrementSize;
+                    }
+                    WakeWaitersLocked(_windowWaiters);
+                }
+                break;
+
+            case Http2Frame.RstStreamFrame rst:
+                bool expectedClose;
+                lock (_stateLock)
+                {
+                    expectedClose = _finishedFileTransferStreams.Remove(rst.StreamId);
+                }
+                if (!expectedClose)
+                {
+                    throw new IOException($"RemoteXPC HTTP/2 stream {rst.StreamId} reset (error={rst.ErrorCode}).");
+                }
+                break;
+
+            case Http2Frame.GoAwayFrame ga:
+                throw new IOException($"RemoteXPC HTTP/2 GOAWAY (error={ga.ErrorCode}): {ga.DebugData}");
+
+            case Http2Frame.DataFrame df:
+                lock (_stateLock)
+                {
+                    if (!_streamQueues.TryGetValue(df.StreamId, out var q))
+                    {
+                        q = new Queue<byte[]>();
+                        _streamQueues[df.StreamId] = q;
+                    }
+                    q.Enqueue(df.Payload);
+                    if (_dataWaiters.TryGetValue(df.StreamId, out var waiters))
+                    {
+                        WakeWaitersLocked(waiters);
+                    }
+                }
+                if (df.Payload.Length > 0)
+                {
+                    uint len = (uint)df.Payload.Length;
+                    await WriteFramesDirectAsync(
+                        Http2Codec.SerializeWindowUpdate(0, len),
+                        Http2Codec.SerializeWindowUpdate(df.StreamId, len),
+                        ct).ConfigureAwait(false);
+                    Interlocked.Add(ref _windowUpdatesSent, 2);
+                }
+                break;
+        }
+    }
+
+    private async Task WriteFrameDirectAsync(byte[] frame, CancellationToken ct)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_disposed) return;
+            await _stream.WriteAsync(frame, ct).ConfigureAwait(false);
+            await _stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async Task WriteFramesDirectAsync(byte[] f1, byte[] f2, CancellationToken ct)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_disposed) return;
+            await _stream.WriteAsync(f1, ct).ConfigureAwait(false);
+            await _stream.WriteAsync(f2, ct).ConfigureAwait(false);
+            await _stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private void ThrowIfFaulted()
+    {
+        if (Volatile.Read(ref _faultException) is { } ex)
+        {
+            throw new IOException($"RemoteXPC connection is closed: {ex.Message}", ex);
+        }
+    }
+
+    private void ThrowIfFaultedLocked()
+    {
+        if (_faultException is not null)
+        {
+            throw new IOException($"RemoteXPC connection is closed: {_faultException.Message}", _faultException);
+        }
+    }
+
+    private void MarkFaulted(Exception ex)
+    {
+        lock (_stateLock)
+        {
+            _faultException ??= ex;
+            WakeWaitersLocked(_windowWaiters);
+            foreach (var list in _dataWaiters.Values)
+            {
+                WakeWaitersLocked(list);
+            }
+            foreach (var waiter in _pingAckWaiters.Values)
+            {
+                waiter.TrySetResult(false);
+            }
+            _pingAckWaiters.Clear();
+        }
+    }
+
+    private static void WakeWaitersLocked(List<TaskCompletionSource> waiters)
+    {
+        if (waiters.Count == 0) return;
+        foreach (var tcs in waiters)
+        {
+            tcs.TrySetResult();
+        }
+        waiters.Clear();
+    }
+
+    private static ReadOnlyMemory<byte> StripXpcWrapperPrefix(byte[] buf, out bool stripped)
+    {
+        stripped = false;
+        if (buf.Length < XpcMessage.HeaderSize)
+        {
+            return buf;
+        }
+        uint magic = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(0, 4));
+        if (magic != XpcMessage.Magic)
+        {
+            return buf;
+        }
+        ulong bodyLen = BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(8, 8));
+        ulong wrapperLen = XpcMessage.HeaderSize + bodyLen;
+        if ((ulong)buf.Length < wrapperLen)
+        {
+            return buf;
+        }
+        stripped = true;
+        return buf.AsMemory((int)wrapperLen);
+    }
+
+    public void Dispose()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            _disposeCts.Cancel();
+            MarkFaulted(new ObjectDisposedException(nameof(RemoteXpcClient)));
+            _stream.Dispose();
+            if (_pumpTask is { IsCompleted: true })
+            {
+                _writeLock.Dispose();
+                _readLock.Dispose();
+                _disposeCts.Dispose();
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            _disposeCts.Cancel();
+            MarkFaulted(new ObjectDisposedException(nameof(RemoteXpcClient)));
+            await _stream.DisposeAsync().ConfigureAwait(false);
+            bool pumpDone = _pumpTask is null;
+            if (_pumpTask is not null)
+            {
+                await Task.WhenAny(_pumpTask, Task.Delay(350)).ConfigureAwait(false);
+                pumpDone = _pumpTask.IsCompleted;
+            }
+            if (pumpDone)
+            {
+                _writeLock.Dispose();
+                _readLock.Dispose();
+                _disposeCts.Dispose();
+            }
+        }
+    }
+}

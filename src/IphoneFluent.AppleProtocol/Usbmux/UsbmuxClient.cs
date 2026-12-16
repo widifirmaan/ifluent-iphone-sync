@@ -1,0 +1,360 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Text;
+using IphoneFluent.AppleProtocol.Plist;
+
+namespace IphoneFluent.AppleProtocol.Usbmux;
+
+public enum UsbmuxConnectionKind
+{
+    Usb,
+    Network,
+    Unknown
+}
+
+public sealed record UsbmuxDeviceInfo(
+    uint DeviceId,
+    string Udid,
+    UsbmuxConnectionKind ConnectionKind,
+    IPAddress? NetworkAddress,
+    string RawConnectionType);
+
+public abstract record UsbmuxListenEvent
+{
+    public sealed record Attached(UsbmuxDeviceInfo Device) : UsbmuxListenEvent;
+    public sealed record Detached(uint DeviceId) : UsbmuxListenEvent;
+}
+
+public sealed class UsbmuxException : Exception
+{
+    public int? ErrorCode { get; }
+
+    public UsbmuxException(string message, int? errorCode = null) : base(message)
+    {
+        ErrorCode = errorCode;
+    }
+}
+
+/// <summary>
+/// Pure C# client for Apple Mobile Device Service / usbmuxd (TCP 127.0.0.1:27015 on Windows).
+/// </summary>
+public sealed class UsbmuxClient : IAsyncDisposable, IDisposable
+{
+    public const string DefaultHost = "127.0.0.1";
+    public const int DefaultPort = 27015;
+    private const uint ProtocolVersion = 1;
+    private const uint PlistMessageType = 8;
+    private const int HeaderSize = 16;
+    private const int MaxPacketBytes = 16 * 1024 * 1024;
+
+    private readonly TcpClient _tcpClient;
+    private readonly NetworkStream _stream;
+    private uint _tagCounter;
+    private bool _disposed;
+
+    private UsbmuxClient(TcpClient tcpClient, uint initialTag = 1)
+    {
+        _tcpClient = tcpClient;
+        _stream = tcpClient.GetStream();
+        _tagCounter = initialTag;
+    }
+
+    public static async Task<UsbmuxClient> ConnectAsync(
+        string host = DefaultHost,
+        int port = DefaultPort,
+        CancellationToken ct = default)
+    {
+        var tcp = new TcpClient { NoDelay = true };
+        try
+        {
+            await tcp.ConnectAsync(host, port, ct).ConfigureAwait(false);
+            return new UsbmuxClient(tcp);
+        }
+        catch
+        {
+            tcp.Dispose();
+            throw;
+        }
+    }
+
+    public Stream DetachStream()
+    {
+        _disposed = true;
+        return _stream;
+    }
+
+    public async Task<IReadOnlyList<UsbmuxDeviceInfo>> ListDevicesAsync(CancellationToken ct = default)
+    {
+        var req = CreateBaseRequest("ListDevices");
+        await SendPlistAsync(req, ct).ConfigureAwait(false);
+        var res = await ReadPlistAsync(ct).ConfigureAwait(false);
+
+        var listVal = res.Get("DeviceList")?.AsArray();
+        if (listVal is null)
+        {
+            return Array.Empty<UsbmuxDeviceInfo>();
+        }
+
+        var devices = new List<UsbmuxDeviceInfo>(listVal.Count);
+        foreach (var item in listVal)
+        {
+            if (ParseDeviceEntry(item) is { } dev)
+            {
+                devices.Add(dev);
+            }
+        }
+        return devices;
+    }
+
+    public async Task<string> ReadBuidAsync(CancellationToken ct = default)
+    {
+        var req = CreateBaseRequest("ReadBUID");
+        await SendPlistAsync(req, ct).ConfigureAwait(false);
+        var res = await ReadPlistAsync(ct).ConfigureAwait(false);
+        return res.Get("BUID")?.AsString()
+            ?? throw new UsbmuxException("Missing BUID in ReadBUID response.");
+    }
+
+    public async Task<byte[]?> TryReadPairRecordAsync(string udid, CancellationToken ct = default)
+    {
+        var req = CreateBaseRequest("ReadPairRecord");
+        req["PairRecordID"] = PlistValue.String(udid);
+        await SendPlistAsync(req, ct).ConfigureAwait(false);
+        var res = await ReadPlistAsync(ct).ConfigureAwait(false);
+
+        if (res.Get("PairRecordData")?.AsData() is { } data)
+        {
+            return data;
+        }
+
+        if (res.Get("Number")?.AsInt64() is long err && err != 0)
+        {
+            return null;
+        }
+        return null;
+    }
+
+    public async Task SavePairRecordAsync(
+        string udid,
+        uint deviceId,
+        byte[] pairRecordXml,
+        CancellationToken ct = default)
+    {
+        var req = CreateBaseRequest("SavePairRecord");
+        req["PairRecordID"] = PlistValue.String(udid);
+        req["DeviceID"] = PlistValue.Integer(deviceId);
+        req["PairRecordData"] = PlistValue.Data(pairRecordXml);
+        await SendPlistAsync(req, ct).ConfigureAwait(false);
+
+        var res = await ReadPlistAsync(ct).ConfigureAwait(false);
+        ThrowIfUsbmuxResultFailed(res, "SavePairRecord");
+    }
+
+    public async Task DeletePairRecordAsync(string udid, CancellationToken ct = default)
+    {
+        var req = CreateBaseRequest("DeletePairRecord");
+        req["PairRecordID"] = PlistValue.String(udid);
+        await SendPlistAsync(req, ct).ConfigureAwait(false);
+
+        var res = await ReadPlistAsync(ct).ConfigureAwait(false);
+        ThrowIfUsbmuxResultFailed(res, "DeletePairRecord");
+    }
+
+    /// <summary>
+    /// Upgrades this usbmuxd socket into a raw byte stream tunneled to the specified iPhone TCP port.
+    /// After calling this method, the caller owns the returned stream and should not send more usbmuxd commands on this instance.
+    /// </summary>
+    public async Task<Stream> ConnectToPortAsync(uint deviceId, ushort port, CancellationToken ct = default)
+    {
+        ushort wirePort = BitConverter.IsLittleEndian
+            ? BinaryPrimitives.ReverseEndianness(port)
+            : port;
+
+        var req = CreateBaseRequest("Connect");
+        req["DeviceID"] = PlistValue.Integer(deviceId);
+        req["PortNumber"] = PlistValue.Integer(wirePort);
+        await SendPlistAsync(req, ct).ConfigureAwait(false);
+
+        var res = await ReadPlistAsync(ct).ConfigureAwait(false);
+        ThrowIfUsbmuxResultFailed(res, $"Connect(port={port})");
+        return DetachStream();
+    }
+
+    public async IAsyncEnumerable<UsbmuxListenEvent> ListenAsync(
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        var req = CreateBaseRequest("Listen");
+        await SendPlistAsync(req, ct).ConfigureAwait(false);
+        var ack = await ReadPlistAsync(ct).ConfigureAwait(false);
+        ThrowIfUsbmuxResultFailed(ack, "Listen");
+
+        while (!ct.IsCancellationRequested)
+        {
+            var msg = await ReadPlistAsync(ct).ConfigureAwait(false);
+            string? msgType = msg.Get("MessageType")?.AsString();
+            if (string.Equals(msgType, "Attached", StringComparison.Ordinal))
+            {
+                if (ParseDeviceEntry(msg) is { } dev)
+                {
+                    yield return new UsbmuxListenEvent.Attached(dev);
+                }
+            }
+            else if (string.Equals(msgType, "Detached", StringComparison.Ordinal))
+            {
+                if (msg.Get("DeviceID")?.AsUInt64() is ulong id)
+                {
+                    yield return new UsbmuxListenEvent.Detached((uint)id);
+                }
+            }
+        }
+    }
+
+    internal static byte[] FramePacket(uint tag, byte[] payload)
+    {
+        int totalLen = HeaderSize + payload.Length;
+        byte[] packet = new byte[totalLen];
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(0, 4), (uint)totalLen);
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(4, 4), ProtocolVersion);
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(8, 4), PlistMessageType);
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(12, 4), tag);
+        Buffer.BlockCopy(payload, 0, packet, HeaderSize, payload.Length);
+        return packet;
+    }
+
+    internal static UsbmuxDeviceInfo? ParseDeviceEntry(PlistValue entry)
+    {
+        var dict = entry.AsDict();
+        if (dict is null) return null;
+
+        var props = entry.Get("Properties")?.AsDict();
+        if (props is null) return null;
+
+        ulong? rawId = entry.Get("DeviceID")?.AsUInt64()
+            ?? (props.TryGetValue("DeviceID", out var pid) ? pid.AsUInt64() : null);
+        if (rawId is null) return null;
+
+        string udid = props.TryGetValue("SerialNumber", out var sn) ? sn.AsString() ?? string.Empty : string.Empty;
+        string connStr = props.TryGetValue("ConnectionType", out var ct) ? ct.AsString() ?? string.Empty : string.Empty;
+
+        UsbmuxConnectionKind kind;
+        IPAddress? ip = null;
+
+        if (string.Equals(connStr, "USB", StringComparison.OrdinalIgnoreCase))
+        {
+            kind = UsbmuxConnectionKind.Usb;
+        }
+        else if (string.Equals(connStr, "Network", StringComparison.OrdinalIgnoreCase))
+        {
+            kind = UsbmuxConnectionKind.Network;
+            if (props.TryGetValue("NetworkAddress", out var na) && na.AsData() is { } addrBytes)
+            {
+                ip = ParseSockAddr(addrBytes);
+            }
+        }
+        else
+        {
+            kind = UsbmuxConnectionKind.Unknown;
+        }
+
+        return new UsbmuxDeviceInfo((uint)rawId.Value, udid, kind, ip, connStr);
+    }
+
+    internal static IPAddress? ParseSockAddr(ReadOnlySpan<byte> addr)
+    {
+        if (addr.Length < 8) return null;
+
+        // macOS/iOS sends sockaddr with sin_len as byte 0; Windows sometimes puts sin_family at byte 0.
+        byte family = addr[0] switch
+        {
+            0x10 or 0x1C => addr[1],
+            _ => addr[0]
+        };
+
+        // AF_INET == 2
+        if (family == 2 && addr.Length >= 8)
+        {
+            return new IPAddress(addr.Slice(4, 4));
+        }
+
+        // AF_INET6: Windows = 23, Linux = 10, Darwin = 30
+        if ((family == 23 || family == 30 || family == 10) && addr.Length >= 24)
+        {
+            return new IPAddress(addr.Slice(8, 16));
+        }
+
+        return null;
+    }
+
+    private Dictionary<string, PlistValue> CreateBaseRequest(string messageType) => new(StringComparer.Ordinal)
+    {
+        ["MessageType"] = PlistValue.String(messageType),
+        ["ProgName"] = PlistValue.String("IphoneFluent"),
+        ["ClientVersionString"] = PlistValue.String("IphoneFluent-1.0"),
+        ["kLibUSBMuxVersion"] = PlistValue.Integer(3)
+    };
+
+    private async Task SendPlistAsync(Dictionary<string, PlistValue> dict, CancellationToken ct)
+    {
+        byte[] payload = PlistCodec.ToXmlBytes(PlistValue.Dict(dict));
+        uint tag = ++_tagCounter;
+        byte[] frame = FramePacket(tag, payload);
+        await _stream.WriteAsync(frame, ct).ConfigureAwait(false);
+        await _stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<PlistValue> ReadPlistAsync(CancellationToken ct)
+    {
+        byte[] header = new byte[HeaderSize];
+        await _stream.ReadExactlyAsync(header, ct).ConfigureAwait(false);
+
+        uint totalLen = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0, 4));
+        if (totalLen < HeaderSize || totalLen > MaxPacketBytes)
+        {
+            throw new UsbmuxException($"Invalid usbmuxd packet length {totalLen}.");
+        }
+
+        int payloadLen = (int)totalLen - HeaderSize;
+        byte[] payload = new byte[payloadLen];
+        if (payloadLen > 0)
+        {
+            await _stream.ReadExactlyAsync(payload, ct).ConfigureAwait(false);
+        }
+        return PlistCodec.Parse(payload);
+    }
+
+    private static void ThrowIfUsbmuxResultFailed(PlistValue res, string operation)
+    {
+        if (res.Get("Number")?.AsInt64() is not long code)
+        {
+            throw new UsbmuxException($"Missing Number status in usbmuxd {operation} response.");
+        }
+        if (code == 0) return;
+
+        string detail = code switch
+        {
+            1 => "BadCommand",
+            2 => "BadDevice",
+            3 => "ConnectionRefused",
+            6 => "BadVersion",
+            _ => $"ErrorCode={code}"
+        };
+        throw new UsbmuxException($"usbmuxd {operation} failed: {detail}", (int)code);
+    }
+
+    public void Dispose()
+    {
+        if (!_disposed)
+        {
+            _tcpClient.Dispose();
+            _disposed = true;
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
+    }
+}

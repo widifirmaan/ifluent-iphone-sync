@@ -1,0 +1,1084 @@
+using System.Collections.ObjectModel;
+using System.Text;
+using IphoneFluent.AppleProtocol;
+using IphoneFluent.AppleProtocol.Services;
+
+namespace IphoneFluent.Clipboard;
+
+public enum ClipboardContentKind
+{
+    Text,
+    Image,
+    File
+}
+
+public sealed record ClipboardHistoryEntry(
+    Guid Id,
+    ClipboardOrigin Origin,
+    ClipboardContentKind Kind,
+    string Title,
+    string Subtitle,
+    byte[] RawPayload,
+    string? LocalFilePath,
+    string? Uti,
+    DateTimeOffset TimestampUtc);
+
+/// <summary>
+/// Full bi-directional Windows <-> iOS clipboard synchronization engine.
+/// Uses dedicated AUTONOTIFY push and RESOLVE/SET RPC XPC streams to guarantee zero contention,
+/// plus SHA-256 LoopGuard echo suppression.
+/// </summary>
+public sealed class ClipboardSyncEngine : IAsyncDisposable
+{
+    private const int InlineThresholdBytes = 256 * 1024;
+    private const int MaxHistoryItems = 50;
+    private static readonly TimeSpan KeepaliveInterval = TimeSpan.FromSeconds(10);
+
+    private readonly WindowsClipboardBridge _pcBridge;
+    private readonly ClipboardInboxWriter _inbox;
+    private readonly LoopGuard _loopGuard = new(TimeSpan.FromSeconds(5));
+    private readonly SemaphoreSlim _rpcLock = new(1, 1);
+    private readonly SemaphoreSlim _localSyncLock = new(1, 1);
+    private readonly SemaphoreSlim _clientSwapLock = new(1, 1);
+    private readonly object _ctsLock = new();
+
+    private IphoneSession? _session;
+    private PasteboardServiceClient? _pushClient;
+    private PasteboardServiceClient? _rpcClient;
+    private CancellationTokenSource? _sessionCts;
+    private Task? _iphoneListenTask;
+    private Task? _keepaliveTask;
+    private long? _lastSeenChangeCount;
+    private long? _lastSelfSetChangeCount;
+    private string? _lastPushedLocalHash;
+    private long _localChangeGeneration;
+
+    public ClipboardSyncEngine(WindowsClipboardBridge pcBridge, ClipboardInboxWriter? inbox = null)
+    {
+        _pcBridge = pcBridge;
+        _inbox = inbox ?? new ClipboardInboxWriter();
+        _pcBridge.LocalClipboardChanged += OnLocalClipboardChanged;
+    }
+
+    public ObservableCollection<ClipboardHistoryEntry> History { get; } = new();
+    public event Action<ClipboardHistoryEntry>? ItemSynced;
+    public event Action<string>? SyncWarning;
+
+    public async Task AttachAsync(IphoneSession session, CancellationToken ct = default)
+    {
+        await DetachAsync().ConfigureAwait(false);
+        _inbox.PruneOlderThan(TimeSpan.FromHours(12));
+
+        _session = session;
+        _lastSeenChangeCount = null;
+        _lastSelfSetChangeCount = null;
+        _lastPushedLocalHash = null;
+
+        _pcBridge.LocalClipboardChanged -= OnLocalClipboardChanged;
+        _pcBridge.LocalClipboardChanged += OnLocalClipboardChanged;
+
+        var (pushClient, rpcClient) = await CreateClientPairAsync(session, ct).ConfigureAwait(false);
+        _pushClient = pushClient;
+        _rpcClient = rpcClient;
+
+        await _pcBridge.StartWatchingAsync().ConfigureAwait(false);
+
+        CancellationToken sessionToken;
+        lock (_ctsLock)
+        {
+            _sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            sessionToken = _sessionCts.Token;
+        }
+        _iphoneListenTask = Task.Run(() => ListenIphonePushLoopAsync(sessionToken));
+        _keepaliveTask = Task.Run(() => KeepaliveLoopAsync(sessionToken));
+
+        // Sync any pasteboard content already copied on iPhone right before session attached.
+        _ = Task.Run(() => SyncMissedIphoneClipboardAsync(sessionToken), sessionToken);
+    }
+
+    private static async Task<(PasteboardServiceClient Push, PasteboardServiceClient Rpc)> CreateClientPairAsync(
+        IphoneSession session,
+        CancellationToken ct)
+    {
+        var pushStream = await session.OpenServiceStreamAsync(PasteboardServiceClient.RsdServiceName, ct).ConfigureAwait(false);
+        PasteboardServiceClient? pushClient = null;
+        PasteboardServiceClient? rpcClient = null;
+        try
+        {
+            pushClient = await PasteboardServiceClient.CreateAsync(pushStream, ct).ConfigureAwait(false);
+            var rpcStream = await session.OpenServiceStreamAsync(PasteboardServiceClient.RsdServiceName, ct).ConfigureAwait(false);
+            rpcClient = await PasteboardServiceClient.CreateAsync(rpcStream, ct).ConfigureAwait(false);
+            await pushClient.SetAutoNotifyAsync(true, PasteboardDataPolicy.Threshold(InlineThresholdBytes), ct: ct)
+                .ConfigureAwait(false);
+            var result = (pushClient, rpcClient);
+            pushClient = null;
+            rpcClient = null;
+            return result;
+        }
+        finally
+        {
+            if (pushClient is not null) await pushClient.DisposeAsync().ConfigureAwait(false);
+            if (rpcClient is not null) await rpcClient.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task DetachAsync(bool allowUiDispatch = true)
+    {
+        if (allowUiDispatch)
+        {
+            try
+            {
+                await _pcBridge.StopWatchingAsync().WaitAsync(TimeSpan.FromMilliseconds(250)).ConfigureAwait(false);
+            }
+            catch
+            {
+                _pcBridge.StopWatchingImmediateNoDispatch();
+            }
+        }
+        else
+        {
+            _pcBridge.StopWatchingImmediateNoDispatch();
+        }
+
+        _session = null;
+        CancellationTokenSource? ctsToDispose;
+        lock (_ctsLock)
+        {
+            ctsToDispose = _sessionCts;
+            _sessionCts = null;
+        }
+        try { ctsToDispose?.Cancel(); } catch { }
+
+        if (_pushClient is not null)
+        {
+            try { await _pushClient.DisposeAsync().ConfigureAwait(false); } catch { }
+            _pushClient = null;
+        }
+        if (_rpcClient is not null)
+        {
+            try { await _rpcClient.DisposeAsync().ConfigureAwait(false); } catch { }
+            _rpcClient = null;
+        }
+        if (_iphoneListenTask is not null)
+        {
+            try { await Task.WhenAny(_iphoneListenTask, Task.Delay(250)).ConfigureAwait(false); } catch { }
+            _iphoneListenTask = null;
+        }
+        if (_keepaliveTask is not null)
+        {
+            try { await Task.WhenAny(_keepaliveTask, Task.Delay(200)).ConfigureAwait(false); } catch { }
+            _keepaliveTask = null;
+        }
+        try { ctsToDispose?.Dispose(); } catch { }
+    }
+
+    /// <summary>
+    /// Detaches any active sync session and clears cached clipboard history and inbox files.
+    /// </summary>
+    public async Task ResetStateAsync(bool allowUiDispatch = true)
+    {
+        await DetachAsync(allowUiDispatch).ConfigureAwait(false);
+        _lastSeenChangeCount = null;
+        _lastSelfSetChangeCount = null;
+        _lastPushedLocalHash = null;
+        _inbox.ClearInbox();
+        lock (History)
+        {
+            History.Clear();
+        }
+    }
+
+    public async Task PushCurrentPcClipboardToIphoneAsync()
+    {
+        if (_rpcClient is null && _session is null) return;
+        await _localSyncLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_rpcClient is null && _session is null) return;
+            var payload = await _pcBridge.CaptureCurrentAsync().ConfigureAwait(false);
+            if (payload is null) return;
+
+            // Avoid re-uploading multi-MB files on Ctrl+V if WM_CLIPBOARDUPDATE already synced this exact item
+            // and the iPhone pasteboard has not changed since our own SET.
+            string? hash = ComputePayloadHash(payload);
+            if (hash is not null &&
+                string.Equals(hash, _lastPushedLocalHash, StringComparison.Ordinal) &&
+                _lastSelfSetChangeCount.HasValue &&
+                (_lastSeenChangeCount is null || _lastSeenChangeCount == _lastSelfSetChangeCount))
+            {
+                return;
+            }
+
+            await SendPcPayloadToIphoneAsync(payload, forcePush: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            _localSyncLock.Release();
+        }
+    }
+
+    private static string? ComputePayloadHash(PcClipboardPayload payload) => payload switch
+    {
+        PcClipboardPayload.Text t => LoopGuard.ComputePayloadHash(Encoding.UTF8.GetBytes(t.Value), "text"),
+        PcClipboardPayload.Image img => LoopGuard.ComputePayloadHash(img.Formats.PngBytes, "image"),
+        PcClipboardPayload.SingleFile f => LoopGuard.ComputePayloadHash(f.Bytes, "file"),
+        _ => null
+    };
+
+    /// <summary>
+    /// Sends one PNG image to both the iPhone pasteboard and the Windows clipboard.
+    /// Used by the screenshot button so the shot lands on both devices at once.
+    /// The loop guard stops the PC watcher from echoing the same image back.
+    /// </summary>
+    public async Task PushImagePngToBothAsync(byte[] pngBytes, string? fileName = null)
+    {
+        if (pngBytes is null || pngBytes.Length == 0) return;
+        string hash = LoopGuard.ComputePayloadHash(pngBytes, "image");
+        _loopGuard.RecordSync(hash, ClipboardOrigin.IPhone, DateTimeOffset.UtcNow);
+        await _pcBridge.SetBitmapAsync(pngBytes).ConfigureAwait(false);
+
+        string label = string.IsNullOrWhiteSpace(fileName) ? "Screenshot" : fileName;
+        AddHistory(new ClipboardHistoryEntry(
+            Guid.NewGuid(),
+            ClipboardOrigin.Pc,
+            ClipboardContentKind.Image,
+            label,
+            FormatSize(pngBytes.Length),
+            pngBytes,
+            null,
+            PasteboardUtis.Png,
+            DateTimeOffset.UtcNow));
+
+        if (_rpcClient is null && _session is null) return;
+        byte[]? jpgTwin = null;
+        try
+        {
+            var encoded = await ImageTranscoder.TranscodeBytesToAppleFormatsAsync(pngBytes).ConfigureAwait(false);
+            jpgTwin = encoded.JpegBytes;
+        }
+        catch
+        {
+        }
+
+        using var rpcCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        long? newCc = await ExecuteRpcWithAutoHealAsync(async (rpc, token) =>
+        {
+            if (!string.IsNullOrWhiteSpace(fileName))
+            {
+                return await rpc.SetImageFileAsync(pngBytes, PasteboardUtis.Png, fileName, ct: token).ConfigureAwait(false);
+            }
+            var variants = new List<(string Uti, byte[] Bytes)> { (PasteboardUtis.Png, pngBytes) };
+            if (jpgTwin is { Length: > 0 })
+            {
+                variants.Add((PasteboardUtis.Jpeg, jpgTwin));
+            }
+            return await rpc.SetImagesAsync(variants, ct: token).ConfigureAwait(false);
+        }, rpcCts.Token).ConfigureAwait(false);
+        RecordSelfSetChangeCount(newCc);
+    }
+
+    public async Task ReCopyEntryToBothAsync(ClipboardHistoryEntry entry)
+    {
+        switch (entry.Kind)
+        {
+            case ClipboardContentKind.Text:
+                string text = Encoding.UTF8.GetString(entry.RawPayload);
+                string tHash = LoopGuard.ComputePayloadHash(entry.RawPayload, "text");
+                _loopGuard.RecordSync(tHash, ClipboardOrigin.IPhone, DateTimeOffset.UtcNow);
+                await _pcBridge.SetTextAsync(text).ConfigureAwait(false);
+                if (_rpcClient is not null || _session is not null)
+                {
+                    RecordSelfSetChangeCount(await ExecuteRpcWithAutoHealAsync(
+                        (rpc, token) => rpc.SetTextAsync(text, ct: token),
+                        CancellationToken.None).ConfigureAwait(false));
+                }
+                break;
+
+            case ClipboardContentKind.Image:
+                _loopGuard.RecordSync(LoopGuard.ComputePayloadHash(entry.RawPayload, "image"), ClipboardOrigin.IPhone, DateTimeOffset.UtcNow);
+                _loopGuard.RecordSync(LoopGuard.ComputePayloadHash(entry.RawPayload, "file"), ClipboardOrigin.IPhone, DateTimeOffset.UtcNow);
+                if (!string.IsNullOrEmpty(entry.LocalFilePath) && File.Exists(entry.LocalFilePath))
+                {
+                    await _pcBridge.SetFileAsync(entry.LocalFilePath, entry.RawPayload).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _pcBridge.SetBitmapAsync(entry.RawPayload).ConfigureAwait(false);
+                }
+                if (_rpcClient is not null || _session is not null)
+                {
+                    string imgFileName = !string.IsNullOrWhiteSpace(entry.Title)
+                        ? Path.GetFileName(entry.Title)
+                        : "clipboard-image.png";
+                    RecordSelfSetChangeCount(await ExecuteRpcWithAutoHealAsync(
+                        (rpc, token) => rpc.SetImageFileAsync(entry.RawPayload, PasteboardUtis.Png, imgFileName, ct: token),
+                        CancellationToken.None).ConfigureAwait(false));
+                }
+                break;
+
+            case ClipboardContentKind.File:
+                if (!string.IsNullOrEmpty(entry.LocalFilePath) && File.Exists(entry.LocalFilePath))
+                {
+                    await _pcBridge.SetFileAsync(entry.LocalFilePath, entry.RawPayload is { Length: > 0 } ? entry.RawPayload : null)
+                        .ConfigureAwait(false);
+                    if (_rpcClient is not null || _session is not null)
+                    {
+                        byte[] bytes = await File.ReadAllBytesAsync(entry.LocalFilePath).ConfigureAwait(false);
+                        string uti = entry.Uti ?? PasteboardUtis.UtiForExtension(Path.GetExtension(entry.LocalFilePath));
+                        string fName = Path.GetFileName(entry.LocalFilePath);
+                        RecordSelfSetChangeCount(await ExecuteRpcWithAutoHealAsync(
+                            (rpc, token) => PasteboardUtis.IsImageUti(uti)
+                                ? rpc.SetImageFileAsync(bytes, uti, fName, ct: token)
+                                : rpc.SetFileAsync(bytes, uti, fName, ct: token),
+                            CancellationToken.None).ConfigureAwait(false));
+                    }
+                }
+                break;
+        }
+    }
+
+    private CancellationToken GetSessionTokenSnapshot()
+    {
+        lock (_ctsLock)
+        {
+            if (_sessionCts is null) return new CancellationToken(true);
+            try { return _sessionCts.Token; }
+            catch (ObjectDisposedException) { return new CancellationToken(true); }
+        }
+    }
+
+    private void OnLocalClipboardChanged()
+    {
+        if (_rpcClient is null && _session is null) return;
+        long gen = Interlocked.Increment(ref _localChangeGeneration);
+        _ = Task.Run(async () =>
+        {
+            var token = GetSessionTokenSnapshot();
+            if (token.IsCancellationRequested) return;
+            bool lockTaken = false;
+            try
+            {
+                await _localSyncLock.WaitAsync(token).ConfigureAwait(false);
+                lockTaken = true;
+                await Task.Delay(55, token).ConfigureAwait(false);
+                // Coalesce burst WinRT ContentChanged notifications emitted for the same copy operation.
+                if (gen != Volatile.Read(ref _localChangeGeneration))
+                {
+                    return;
+                }
+                var captured = await _pcBridge.CaptureCurrentAsync().ConfigureAwait(false);
+                if (captured is not null)
+                {
+                    await SendPcPayloadToIphoneAsync(captured, forcePush: false, token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+            {
+            }
+            catch (Exception ex)
+            {
+                string detail = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : $"{ex.GetType().Name}: {ex.Message}";
+                SyncWarning?.Invoke($"PC->iPhone clipboard sync skipped: {detail}");
+            }
+            finally
+            {
+                if (lockTaken)
+                {
+                    try { _localSyncLock.Release(); } catch (ObjectDisposedException) { }
+                }
+            }
+        });
+    }
+
+    private async Task SendPcPayloadToIphoneAsync(
+        PcClipboardPayload payload,
+        bool forcePush = false,
+        CancellationToken ct = default)
+    {
+        if (_rpcClient is null && _session is null) return;
+        var now = DateTimeOffset.UtcNow;
+
+        switch (payload)
+        {
+            case PcClipboardPayload.Skipped skipped:
+                SyncWarning?.Invoke(skipped.Reason);
+                break;
+
+            case PcClipboardPayload.Text text:
+                byte[] utf8 = Encoding.UTF8.GetBytes(text.Value);
+                string textHash = LoopGuard.ComputePayloadHash(utf8, "text");
+                if (!forcePush && _loopGuard.ShouldSuppressEcho(textHash, ClipboardOrigin.Pc, now)) return;
+
+                _loopGuard.RecordSync(textHash, ClipboardOrigin.Pc, now);
+                long? textCc = await ExecuteRpcWithAutoHealAsync(
+                    (rpc, token) => text.IsWebLink
+                        ? rpc.SetWebLinkAsync(text.Value, ct: token)
+                        : rpc.SetTextAsync(text.Value, ct: token),
+                    ct).ConfigureAwait(false);
+                RecordSelfSetChangeCount(textCc, textHash);
+                AddHistory(new ClipboardHistoryEntry(
+                    Guid.NewGuid(), ClipboardOrigin.Pc, ClipboardContentKind.Text,
+                    TruncatePreview(text.Value), $"{utf8.Length} B", utf8, null,
+                    text.IsWebLink ? PasteboardUtis.Url : PasteboardUtis.Utf8PlainText, now));
+                break;
+
+            case PcClipboardPayload.Image img:
+                string imgHash = LoopGuard.ComputePayloadHash(img.Formats.PngBytes, "image");
+                string imgFileHash = LoopGuard.ComputePayloadHash(img.Formats.PngBytes, "file");
+                if (!forcePush &&
+                    (_loopGuard.ShouldSuppressEcho(imgHash, ClipboardOrigin.Pc, now) ||
+                     _loopGuard.ShouldSuppressEcho(imgFileHash, ClipboardOrigin.Pc, now)))
+                {
+                    return;
+                }
+
+                _loopGuard.RecordSync(imgHash, ClipboardOrigin.Pc, now);
+                _loopGuard.RecordSync(imgFileHash, ClipboardOrigin.Pc, now);
+                string label = string.IsNullOrWhiteSpace(img.SuggestedName)
+                    ? $"clipboard-image-{now.ToLocalTime():yyyyMMdd-HHmmss}.png"
+                    : img.SuggestedName;
+                long? imgCc = await ExecuteRpcWithAutoHealAsync(
+                    (rpc, token) => rpc.SetImageFileAsync(img.Formats.PngBytes, PasteboardUtis.Png, label, fallbackPngTwin: null, ct: token),
+                    ct).ConfigureAwait(false);
+                RecordSelfSetChangeCount(imgCc, imgHash);
+                AddHistory(new ClipboardHistoryEntry(
+                    Guid.NewGuid(), ClipboardOrigin.Pc, ClipboardContentKind.Image,
+                    label, FormatSize(img.Formats.PngBytes.Length), img.Formats.PngBytes, null, PasteboardUtis.Png, now));
+                break;
+
+            case PcClipboardPayload.SingleFile file:
+                string fileHash = LoopGuard.ComputePayloadHash(file.Bytes, "file");
+                if (!forcePush && _loopGuard.ShouldSuppressEcho(fileHash, ClipboardOrigin.Pc, now)) return;
+
+                _loopGuard.RecordSync(fileHash, ClipboardOrigin.Pc, now);
+                long? fileCc = await ExecuteRpcWithAutoHealAsync((rpc, token) =>
+                {
+                    if (PasteboardUtis.IsImageUti(file.Uti))
+                    {
+                        return rpc.SetImageFileAsync(file.Bytes, file.Uti, file.FileName, file.TiffTwin, ct: token);
+                    }
+                    return rpc.SetFileAsync(file.Bytes, file.Uti, file.FileName, ct: token);
+                }, ct).ConfigureAwait(false);
+                RecordSelfSetChangeCount(fileCc, fileHash);
+                AddHistory(new ClipboardHistoryEntry(
+                    Guid.NewGuid(), ClipboardOrigin.Pc, ClipboardContentKind.File,
+                    file.FileName, FormatSize(file.Bytes.Length), file.PreviewPngBytes ?? [], file.SourceFilePath, file.Uti, now));
+                break;
+        }
+    }
+
+    private void RecordSelfSetChangeCount(long? newChangeCount, string? localHash = null)
+    {
+        if (newChangeCount.HasValue)
+        {
+            _lastSelfSetChangeCount = newChangeCount.Value;
+        }
+        if (!string.IsNullOrEmpty(localHash))
+        {
+            _lastPushedLocalHash = localHash;
+        }
+    }
+
+    private async Task<T> ExecuteRpcWithAutoHealAsync<T>(
+        Func<PasteboardServiceClient, CancellationToken, Task<T>> operation,
+        CancellationToken ct)
+    {
+        await _rpcLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var rpc = _rpcClient;
+            if (rpc is null && _session is not null)
+            {
+                await ReopenClientsLockedAsync(reopenPush: false, reopenRpc: true, ct).ConfigureAwait(false);
+                rpc = _rpcClient;
+            }
+            if (rpc is null)
+            {
+                throw new IOException("Pasteboard RPC client is not attached.");
+            }
+
+            try
+            {
+                return await operation(rpc, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (_session is not null && !ct.IsCancellationRequested &&
+                                       ex is IOException or EndOfStreamException or ObjectDisposedException or TimeoutException)
+            {
+                await ReopenClientsLockedAsync(reopenPush: false, reopenRpc: true, ct).ConfigureAwait(false);
+                var fresh = _rpcClient ?? throw new IOException("Pasteboard RPC reconnect failed.", ex);
+                return await operation(fresh, ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            try { _rpcLock.Release(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private async Task ReopenClientsLockedAsync(bool reopenPush, bool reopenRpc, CancellationToken ct)
+    {
+        var session = _session;
+        if (session is null || ct.IsCancellationRequested)
+        {
+            return;
+        }
+
+        await _clientSwapLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (reopenPush && _session is not null)
+            {
+                var oldPush = _pushClient;
+                var stream = await session.OpenServiceStreamAsync(PasteboardServiceClient.RsdServiceName, ct).ConfigureAwait(false);
+                var freshPush = await PasteboardServiceClient.CreateAsync(stream, ct).ConfigureAwait(false);
+                await freshPush.SetAutoNotifyAsync(true, PasteboardDataPolicy.Threshold(InlineThresholdBytes), ct: ct)
+                    .ConfigureAwait(false);
+                _pushClient = freshPush;
+                if (oldPush is not null)
+                {
+                    try { await oldPush.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
+            }
+
+            if (reopenRpc && _session is not null)
+            {
+                var oldRpc = _rpcClient;
+                var stream = await session.OpenServiceStreamAsync(PasteboardServiceClient.RsdServiceName, ct).ConfigureAwait(false);
+                var freshRpc = await PasteboardServiceClient.CreateAsync(stream, ct).ConfigureAwait(false);
+                _rpcClient = freshRpc;
+                if (oldRpc is not null)
+                {
+                    try { await oldRpc.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
+            }
+        }
+        finally
+        {
+            try { _clientSwapLock.Release(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private async Task KeepaliveLoopAsync(CancellationToken ct)
+    {
+        int beat = 0;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(KeepaliveInterval, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || _session is null) break;
+                beat++;
+
+                var push = _pushClient;
+                var rpc = _rpcClient;
+                bool pushOk = push is not null && await push.PingKeepaliveAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                bool rpcOk = rpc is not null && await rpc.PingKeepaliveAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+
+                if ((!pushOk || !rpcOk) && _session is not null && !ct.IsCancellationRequested)
+                {
+                    try
+                    {
+                        bool needPushReopen = !pushOk;
+                        if (!rpcOk && await _rpcLock.WaitAsync(TimeSpan.FromMilliseconds(200), ct).ConfigureAwait(false))
+                        {
+                            try
+                            {
+                                await ReopenClientsLockedAsync(reopenPush: needPushReopen, reopenRpc: true, ct).ConfigureAwait(false);
+                                needPushReopen = false;
+                            }
+                            finally
+                            {
+                                try { _rpcLock.Release(); } catch (ObjectDisposedException) { }
+                            }
+                        }
+                        if (needPushReopen)
+                        {
+                            await ReopenClientsLockedAsync(reopenPush: true, reopenRpc: false, ct).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        SyncWarning?.Invoke($"Keepalive reconnect warning: {ex.Message}");
+                    }
+                }
+                else if (beat % 2 == 0)
+                {
+                    // Light XPC PULL every ~20s keeps iOS pasteboardservice XPC idle watchdog from resetting TCP at 60s
+                    // and catches any push missed during transient drops.
+                    await SyncMissedIphoneClipboardAsync(ct).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task SyncMissedIphoneClipboardAsync(CancellationToken ct)
+    {
+        if (_session is null || ct.IsCancellationRequested) return;
+        try
+        {
+            var snap = await ExecuteRpcWithAutoHealAsync(
+                (rpc, token) => rpc.PullAsync(PasteboardDataPolicy.Threshold(InlineThresholdBytes), ct: token),
+                ct).ConfigureAwait(false);
+            await ProcessIncomingIphoneSnapshotAsync(snap, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task ProcessIncomingIphoneSnapshotAsync(PasteboardSnapshot snapshot, CancellationToken ct)
+    {
+        if (snapshot.ChangeCount.HasValue &&
+            (_lastSeenChangeCount == snapshot.ChangeCount.Value ||
+             _lastSelfSetChangeCount == snapshot.ChangeCount.Value))
+        {
+            _lastSeenChangeCount = snapshot.ChangeCount;
+            return;
+        }
+        _lastSeenChangeCount = snapshot.ChangeCount;
+        await HandleIphoneSnapshotAsync(snapshot, ct).ConfigureAwait(false);
+    }
+
+    private async Task ListenIphonePushLoopAsync(CancellationToken ct)
+    {
+        int consecutiveDrops = 0;
+        bool warnedDrop = false;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var push = _pushClient;
+                if (push is null)
+                {
+                    if (_session is null) break;
+                    await ReopenClientsLockedAsync(reopenPush: true, reopenRpc: false, ct).ConfigureAwait(false);
+                    push = _pushClient;
+                    if (push is null)
+                    {
+                        await Task.Delay(1000, ct).ConfigureAwait(false);
+                        continue;
+                    }
+                }
+
+                var snapshot = await push.ReceivePushAsync(ct).ConfigureAwait(false);
+                consecutiveDrops = 0;
+                if (warnedDrop)
+                {
+                    warnedDrop = false;
+                    SyncWarning?.Invoke("iPhone clipboard listener reconnected.");
+                }
+
+                try
+                {
+                    await ProcessIncomingIphoneSnapshotAsync(snapshot, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception itemEx) when (itemEx is not IOException and not EndOfStreamException and not ObjectDisposedException)
+                {
+                    SyncWarning?.Invoke($"iPhone clipboard item skipped: {itemEx.Message}");
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                if (_session is null || ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                consecutiveDrops++;
+                if (!warnedDrop)
+                {
+                    warnedDrop = true;
+                    SyncWarning?.Invoke($"iPhone clipboard connection interrupted ({ex.Message}); reconnecting...");
+                }
+                int delayMs = consecutiveDrops switch
+                {
+                    1 => 500,
+                    2 => 1200,
+                    _ => 2500
+                };
+                try
+                {
+                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                    await ReopenClientsLockedAsync(reopenPush: true, reopenRpc: true, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch
+                {
+                    if (consecutiveDrops >= 5)
+                    {
+                        SyncWarning?.Invoke($"iPhone clipboard listener stopped: {ex.Message}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private async Task HandleIphoneSnapshotAsync(PasteboardSnapshot snapshot, CancellationToken ct)
+    {
+        if (snapshot.Items.Count == 0 || (_rpcClient is null && _session is null)) return;
+        var primary = snapshot.Items[0];
+        var now = DateTimeOffset.UtcNow;
+
+        string? fileName = await ResolveFilenameAsync(primary, ct).ConfigureAwait(false);
+        string? primaryFileUti = FindPrimaryFileUti(primary, hasExplicitFilename: !string.IsNullOrWhiteSpace(fileName));
+
+        // 1. Named file (e.g. from Files app) or explicit non-image/non-text document/archive/media UTI -> Atomic inbox + CF_HDROP
+        if (primaryFileUti is not null && (!string.IsNullOrEmpty(fileName) || !PasteboardUtis.IsImageUti(primaryFileUti)))
+        {
+            string resolvedUti = primaryFileUti;
+            byte[]? fileBytes = await TryResolveNonBookmarkBytesAsync(primary, primaryFileUti, ct).ConfigureAwait(false);
+            if (fileBytes is null)
+            {
+                foreach (string altUti in primary.Types)
+                {
+                    if (string.Equals(altUti, primaryFileUti, StringComparison.OrdinalIgnoreCase) ||
+                        PasteboardUtis.IsInternalReferenceUti(altUti) ||
+                        PasteboardUtis.TextUtis.Contains(altUti, StringComparer.OrdinalIgnoreCase) ||
+                        PasteboardUtis.RichTextUtis.Contains(altUti, StringComparer.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    fileBytes = await TryResolveNonBookmarkBytesAsync(primary, altUti, ct).ConfigureAwait(false);
+                    if (fileBytes is not null)
+                    {
+                        if (!PasteboardUtis.IsGenericDataUti(altUti))
+                        {
+                            resolvedUti = altUti;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (fileBytes is { Length: > 0 })
+            {
+                string fileHash = LoopGuard.ComputePayloadHash(fileBytes, "file");
+                if (_loopGuard.ShouldSuppressEcho(fileHash, ClipboardOrigin.IPhone, now)) return;
+
+                string finalPath = await _inbox.WriteAtomicAsync(fileBytes, resolvedUti, fileName, ct).ConfigureAwait(false);
+                byte[]? previewPng = null;
+                if (PasteboardUtis.IsImageUti(resolvedUti) ||
+                    PasteboardUtis.IsImageUti(PasteboardUtis.UtiForExtension(Path.GetExtension(finalPath))))
+                {
+                    previewPng = await ImageTranscoder.TryTranscodeToPngAsync(fileBytes).ConfigureAwait(false);
+                }
+
+                _loopGuard.RecordSync(fileHash, ClipboardOrigin.IPhone, now);
+                if (previewPng is { Length: > 0 })
+                {
+                    _loopGuard.RecordSync(LoopGuard.ComputePayloadHash(previewPng, "image"), ClipboardOrigin.IPhone, now);
+                }
+                await _pcBridge.SetFileAsync(finalPath, previewPng).ConfigureAwait(false);
+
+                AddHistory(new ClipboardHistoryEntry(
+                    Guid.NewGuid(), ClipboardOrigin.IPhone, ClipboardContentKind.File,
+                    Path.GetFileName(finalPath), FormatSize(fileBytes.Length), previewPng ?? [], finalPath, resolvedUti, now));
+                return;
+            }
+        }
+
+        // 2. Inline or promised image (e.g. Photos app) -> Atomic inbox file + Windows CF_HDROP + PNG Bitmap preview
+        string? imageUti = FindBestImageUti(primary);
+        if (imageUti is not null)
+        {
+            byte[]? rawImg = await FetchEntryBytesAsync(primary, imageUti, ct).ConfigureAwait(false);
+            if (rawImg is null || rawImg.Length == 0) return;
+
+            byte[]? pngBytes = string.Equals(imageUti, PasteboardUtis.Png, StringComparison.OrdinalIgnoreCase)
+                ? rawImg
+                : await ImageTranscoder.TryTranscodeToPngAsync(rawImg).ConfigureAwait(false);
+
+            string rawHash = LoopGuard.ComputePayloadHash(rawImg, "file");
+            string? pngHash = pngBytes is { Length: > 0 } ? LoopGuard.ComputePayloadHash(pngBytes, "image") : null;
+            if (_loopGuard.ShouldSuppressEcho(rawHash, ClipboardOrigin.IPhone, now) ||
+                (pngHash is not null && _loopGuard.ShouldSuppressEcho(pngHash, ClipboardOrigin.IPhone, now)))
+            {
+                return;
+            }
+
+            string defaultExt = PasteboardUtis.ExtensionForUti(imageUti);
+            if (string.Equals(defaultExt, ".bin", StringComparison.OrdinalIgnoreCase)) defaultExt = ".png";
+            string rawOrFallbackName = !string.IsNullOrWhiteSpace(fileName)
+                ? Path.GetFileName(fileName)
+                : $"iPhone-image-{now.ToLocalTime():yyyyMMdd-HHmmss}{defaultExt}";
+
+            string finalPath = await _inbox.WriteAtomicAsync(rawImg, imageUti, rawOrFallbackName, ct).ConfigureAwait(false);
+            _loopGuard.RecordSync(rawHash, ClipboardOrigin.IPhone, now);
+            if (pngHash is not null)
+            {
+                _loopGuard.RecordSync(pngHash, ClipboardOrigin.IPhone, now);
+            }
+
+            await _pcBridge.SetFileAsync(finalPath, pngBytes).ConfigureAwait(false);
+
+            AddHistory(new ClipboardHistoryEntry(
+                Guid.NewGuid(),
+                ClipboardOrigin.IPhone,
+                ClipboardContentKind.Image,
+                Path.GetFileName(finalPath),
+                FormatSize(rawImg.Length),
+                pngBytes ?? [],
+                finalPath,
+                imageUti,
+                now));
+            return;
+        }
+
+        // 3. Text / URL / Rich text -> Windows Text
+        string? text = snapshot.TryExtractText() ?? await ResolvePromisedTextAsync(primary, ct).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(text))
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(text);
+            string textHash = LoopGuard.ComputePayloadHash(utf8, "text");
+            if (_loopGuard.ShouldSuppressEcho(textHash, ClipboardOrigin.IPhone, now)) return;
+
+            _loopGuard.RecordSync(textHash, ClipboardOrigin.IPhone, now);
+            await _pcBridge.SetTextAsync(text).ConfigureAwait(false);
+
+            AddHistory(new ClipboardHistoryEntry(
+                Guid.NewGuid(), ClipboardOrigin.IPhone, ClipboardContentKind.Text,
+                TruncatePreview(text), $"{utf8.Length} B", utf8, null, PasteboardUtis.Utf8PlainText, now));
+        }
+    }
+
+    private async Task<string?> ResolveFilenameAsync(PasteboardItem item, CancellationToken ct)
+    {
+        if (PasteboardUtis.ExtractItemFilename(item) is { } inlineName)
+        {
+            return inlineName;
+        }
+
+        foreach (string key in new[]
+        {
+            PasteboardUtis.PromisedSuggestedFileName,
+            PasteboardUtis.Filename,
+            PasteboardUtis.FileUrl,
+            PasteboardUtis.FinodeFile,
+            PasteboardUtis.FinderNoderef,
+            "com.apple.finder.node"
+        })
+        {
+            if (!item.Types.Contains(key, StringComparer.OrdinalIgnoreCase)) continue;
+            byte[]? bytes = await FetchEntryBytesAsync(item, key, ct).ConfigureAwait(false);
+            if (bytes is not { Length: > 0 }) continue;
+
+            if (key is PasteboardUtis.FinodeFile or PasteboardUtis.FinderNoderef or "com.apple.finder.node")
+            {
+                if (PasteboardUtis.TryExtractFilenameFromBookmarkBytes(bytes) is { } bmName)
+                {
+                    return bmName;
+                }
+                continue;
+            }
+
+            string s = Encoding.UTF8.GetString(bytes).Trim('\0', ' ', '\r', '\n');
+            if (string.Equals(key, PasteboardUtis.FileUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                if (PasteboardUtis.ExtractLeafFromFileUrl(s) is { } leaf) return leaf;
+            }
+            else if (!string.IsNullOrWhiteSpace(s))
+            {
+                return s;
+            }
+        }
+
+        bool hasNonUrlFileContent = item.Types.Any(t =>
+            !PasteboardUtis.IsInternalReferenceUti(t) &&
+            !PasteboardUtis.TextUtis.Contains(t, StringComparer.OrdinalIgnoreCase) &&
+            !PasteboardUtis.RichTextUtis.Contains(t, StringComparer.OrdinalIgnoreCase) &&
+            (!string.Equals(PasteboardUtis.ExtensionForUti(t), ".bin", StringComparison.OrdinalIgnoreCase) ||
+             PasteboardUtis.IsGenericDataUti(t)));
+        if (hasNonUrlFileContent && item.Types.Contains(PasteboardUtis.UrlName, StringComparer.OrdinalIgnoreCase))
+        {
+            byte[]? bytes = await FetchEntryBytesAsync(item, PasteboardUtis.UrlName, ct).ConfigureAwait(false);
+            if (bytes is { Length: > 0 })
+            {
+                string s = Encoding.UTF8.GetString(bytes).Trim('\0', ' ', '\r', '\n');
+                if (!string.IsNullOrWhiteSpace(s)) return s;
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<string?> ResolvePromisedTextAsync(PasteboardItem item, CancellationToken ct)
+    {
+        foreach (string uti in PasteboardUtis.TextUtis)
+        {
+            if (item.Types.Contains(uti, StringComparer.Ordinal))
+            {
+                byte[]? bytes = await FetchEntryBytesAsync(item, uti, ct).ConfigureAwait(false);
+                if (bytes is { Length: > 0 } && PasteboardUtis.DecodeTextBytes(uti, bytes) is { } s)
+                {
+                    return s;
+                }
+            }
+        }
+        foreach (string uti in PasteboardUtis.RichTextUtis)
+        {
+            if (item.Types.Contains(uti, StringComparer.Ordinal))
+            {
+                byte[]? bytes = await FetchEntryBytesAsync(item, uti, ct).ConfigureAwait(false);
+                if (bytes is { Length: > 0 } && PasteboardUtis.TryRichBytesToPlainText(uti, bytes) is { } rich)
+                {
+                    return rich;
+                }
+            }
+        }
+        return null;
+    }
+
+    private async Task<byte[]?> TryResolveNonBookmarkBytesAsync(PasteboardItem item, string uti, CancellationToken ct)
+    {
+        try
+        {
+            byte[]? bytes = await FetchEntryBytesAsync(item, uti, ct).ConfigureAwait(false);
+            if (bytes is { Length: > 0 } && !PasteboardUtis.IsBookmarkPlistBytes(bytes))
+            {
+                return bytes;
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private async Task<byte[]?> FetchEntryBytesAsync(PasteboardItem item, string uti, CancellationToken ct)
+    {
+        var entry = item.Data.FirstOrDefault(e => string.Equals(e.Uti, uti, StringComparison.Ordinal));
+        if (entry?.Payload is PasteboardPayload.Inline inline)
+        {
+            return inline.Bytes;
+        }
+        if (_rpcClient is null && _session is null) return null;
+
+        return await ExecuteRpcWithAutoHealAsync(
+            (rpc, token) => rpc.ResolveAsync(item.Index, uti, ct: token),
+            ct).ConfigureAwait(false);
+    }
+
+    public static string? FindPrimaryFileUti(PasteboardItem item, bool hasExplicitFilename = false)
+    {
+        string? explicitName = PasteboardUtis.ExtractItemFilename(item);
+        bool hasFileMeta = hasExplicitFilename
+            || explicitName is not null
+            || item.Types.Contains(PasteboardUtis.FileUrl, StringComparer.OrdinalIgnoreCase)
+            || item.Types.Contains(PasteboardUtis.PromisedSuggestedFileName, StringComparer.OrdinalIgnoreCase)
+            || item.Types.Contains(PasteboardUtis.Filename, StringComparer.OrdinalIgnoreCase)
+            || item.Types.Contains(PasteboardUtis.FinodeFile, StringComparer.OrdinalIgnoreCase)
+            || item.Types.Contains(PasteboardUtis.FinderNoderef, StringComparer.OrdinalIgnoreCase)
+            || item.Types.Contains("com.apple.finder.node", StringComparer.OrdinalIgnoreCase);
+
+        // 1. Concrete known non-image, non-text file/document/archive/media UTIs (ignore internal Apple refs)
+        foreach (string uti in item.Types)
+        {
+            if (PasteboardUtis.IsInternalReferenceUti(uti)) continue;
+            if (PasteboardUtis.IsGenericDataUti(uti)) continue;
+            if (PasteboardUtis.TextUtis.Contains(uti, StringComparer.OrdinalIgnoreCase) ||
+                PasteboardUtis.RichTextUtis.Contains(uti, StringComparer.OrdinalIgnoreCase)) continue;
+            if (PasteboardUtis.IsImageUti(uti)) continue;
+            if (!string.Equals(PasteboardUtis.ExtensionForUti(uti), ".bin", StringComparison.OrdinalIgnoreCase))
+            {
+                return uti;
+            }
+        }
+
+        // 2. Named image file (e.g. copied from iOS Files app with FINode/filename metadata)
+        if (hasFileMeta)
+        {
+            if (FindBestImageUti(item) is { } imgFileUti)
+            {
+                return imgFileUti;
+            }
+        }
+
+        // 3. Generic public.data / public.item / unknown custom file UTI ONLY when backed by file metadata
+        // or when no image or text representation exists (so Photos PHAsset IDs never shadow real photos).
+        bool hasImage = FindBestImageUti(item) is not null;
+        bool hasText = item.Types.Any(t =>
+            PasteboardUtis.TextUtis.Contains(t, StringComparer.OrdinalIgnoreCase) ||
+            PasteboardUtis.RichTextUtis.Contains(t, StringComparer.OrdinalIgnoreCase));
+
+        foreach (string uti in item.Types)
+        {
+            if (PasteboardUtis.IsInternalReferenceUti(uti)) continue;
+            if (PasteboardUtis.TextUtis.Contains(uti, StringComparer.OrdinalIgnoreCase) ||
+                PasteboardUtis.RichTextUtis.Contains(uti, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!hasFileMeta) continue;
+            }
+            if (PasteboardUtis.IsImageUti(uti) && !hasFileMeta) continue;
+            if (!hasFileMeta && (hasImage || hasText)) continue;
+            return uti;
+        }
+
+        return null;
+    }
+
+    public static string? FindBestImageUti(PasteboardItem item)
+    {
+        foreach (string uti in PasteboardUtis.ImageUtis)
+        {
+            if (item.Types.Contains(uti, StringComparer.OrdinalIgnoreCase))
+            {
+                return uti;
+            }
+        }
+        return null;
+    }
+
+    private void AddHistory(ClipboardHistoryEntry entry)
+    {
+        ItemSynced?.Invoke(entry);
+        lock (History)
+        {
+            History.Insert(0, entry);
+            while (History.Count > MaxHistoryItems)
+            {
+                History.RemoveAt(History.Count - 1);
+            }
+        }
+    }
+
+    private static string TruncatePreview(string s)
+    {
+        string singleLine = s.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return singleLine.Length > 72 ? singleLine[..72] + "..." : singleLine;
+    }
+
+    private static string FormatSize(int bytes) => bytes switch
+    {
+        < 1024 => $"{bytes} B",
+        < 1024 * 1024 => $"{bytes / 1024.0:F1} KB",
+        _ => $"{bytes / (1024.0 * 1024.0):F2} MB"
+    };
+
+    public async ValueTask DisposeAsync()
+    {
+        await DetachAsync(allowUiDispatch: false).ConfigureAwait(false);
+        _rpcLock.Dispose();
+        _localSyncLock.Dispose();
+        _clientSwapLock.Dispose();
+    }
+}
