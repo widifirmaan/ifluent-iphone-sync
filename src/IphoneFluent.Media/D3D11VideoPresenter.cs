@@ -2306,7 +2306,7 @@ public sealed class D3D11VideoPresenter : IDisposable
             _consecutiveNonBlackFrames++;
             if (_externalBlackScreenLocked &&
                 now >= _suppressExternalLockClearUntilTickMs &&
-                _consecutiveNonBlackFrames >= 1)
+                _consecutiveNonBlackFrames >= 3)
             {
                 _externalBlackScreenLocked = false;
                 externalLockChanged = false;
