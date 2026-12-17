@@ -1367,10 +1367,10 @@ public sealed class TrackpadScrollPlanner
     public const double RunwayMaxY = 0.84;
     public const double RunwayAnchorY = 0.50;
     public const double ScrollDistancePerNotch = 0.085;
-    public const double MaxNormalizedStepPerTick = 0.022;
+    public const double MaxNormalizedStepPerTick = 0.030;
     public const double MaxPendingNotches = 3.0;
-    public const int StartDeadzoneDelta = 10;
-    public const long IdleReleaseMs = 135;
+    public const int StartDeadzoneDelta = 6;
+    public const long IdleReleaseMs = 100;
 
     private bool _active;
     private double _anchorX = 0.50;
