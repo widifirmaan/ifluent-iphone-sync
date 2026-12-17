@@ -2239,7 +2239,6 @@ public sealed class IphoneControllerService : IAsyncDisposable
             _hasFirstVideoFrame = false;
             _presenter.SetPrivacyBlur(true);
             SetLocalStatus(ConnectionPhase.Error, userMessage, 0);
-            RaiseBanner($"Lost connection to iPhone ({reason}).", InfoBarSeverityKind.Warning);
             RaiseLog($"[Session] Lost connection to iPhone: {reason}");
 
             await TeardownActiveSessionLocked(allowAutoLock: false, fastShutdown: true).ConfigureAwait(false);
