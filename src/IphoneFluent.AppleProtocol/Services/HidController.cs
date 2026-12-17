@@ -1015,6 +1015,7 @@ public sealed class HidController : IAsyncDisposable
             if (!_universalKeyboardUnavailable)
             {
                 await EnsureKeyboardSurfaceLockedAsync(ct).ConfigureAwait(false);
+                try { await TrySendUniversalKeyboardReportLockedAsync(_pressedKeyboardUsages, ct).ConfigureAwait(false); } catch { }
             }
         }
         finally

@@ -908,6 +908,19 @@ public sealed partial class MainWindow : Window
         }
 
         e.Handled = true;
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Touch)
+        {
+            if (TryMapPointerToNormalized(pt, out double tnx, out double tny))
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Controller.SendTouchNormalizedAsync(true, tnx, tny);
+                    await Task.Delay(40);
+                    await Controller.SendTouchNormalizedAsync(false, tnx, tny);
+                });
+            }
+            return;
+        }
         _pointerDown = true;
         TouchOverlay.CapturePointer(e.Pointer);
         if (TryMapPointerToNormalized(pt, out double nx, out double ny))
