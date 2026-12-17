@@ -27,7 +27,15 @@ public sealed class CoreDeviceServiceClient : IAsyncDisposable, IDisposable
     public static async Task<CoreDeviceServiceClient> CreateAsync(Stream stream, CancellationToken ct = default)
     {
         var xpc = new RemoteXpcClient(stream);
-        await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            xpc.Dispose();
+            throw;
+        }
         return new CoreDeviceServiceClient(xpc);
     }
 

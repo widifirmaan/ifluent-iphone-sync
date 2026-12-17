@@ -20,6 +20,7 @@ public sealed record XpcMessage(XpcFlags Flags, ulong MessageId, XpcObject? Body
 {
     public const uint Magic = 0x29B00B92;
     public const int HeaderSize = 24;
+    public const int MaxBodyBytes = 64 * 1024 * 1024;
 
     public byte[] Encode()
     {
@@ -59,7 +60,7 @@ public sealed record XpcMessage(XpcFlags Flags, ulong MessageId, XpcObject? Body
         ulong bodyLen = BinaryPrimitives.ReadUInt64LittleEndian(buf.Slice(8, 8));
         ulong msgId = BinaryPrimitives.ReadUInt64LittleEndian(buf.Slice(16, 8));
 
-        if (bodyLen > int.MaxValue - HeaderSize)
+        if (bodyLen > (ulong)MaxBodyBytes)
         {
             throw new FormatException($"XPCMessage body length {bodyLen} exceeds limit.");
         }

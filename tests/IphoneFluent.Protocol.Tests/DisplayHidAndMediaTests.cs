@@ -147,6 +147,31 @@ public class DisplayHidAndMediaTests
     }
 
     [Fact]
+    public void HevcRtpDepacketizer_DropsIncompleteAuOnLossAndResumesAtNextFrame()
+    {
+        var depkt = new HevcRtpDepacketizer();
+        // Frame ts=1000 has seq 10 (start) and seq 12 (end); seq 11 is lost.
+        var p10 = new RtpPacket(false, 100, 10, 1000, 1, new byte[] { (byte)(19 << 1), 0x01, 0xAA });
+        var p12 = new RtpPacket(true, 100, 12, 1000, 1, new byte[] { (byte)(1 << 1), 0x01, 0xBB });
+        // Next frame ts=2000 starts at seq 13.
+        var p13 = new RtpPacket(true, 100, 13, 2000, 1, new byte[] { (byte)(1 << 1), 0x01, 0xCC });
+
+        Assert.Empty(depkt.PushPacket(p10));
+        Assert.False(depkt.TakeLossDetected());
+        Assert.Empty(depkt.PushPacket(p12));
+        // Packet 13 starts a new frame while seq 11 is still missing: loss is reported and
+        // the incomplete frame is dropped, so the new frame is emitted immediately.
+        var aus = depkt.PushPacket(p13);
+        Assert.True(depkt.TakeLossDetected());
+        Assert.Single(aus);
+        Assert.Equal(2000u, aus[0].RtpTimestamp);
+        Assert.False(aus[0].IsKeyframe);
+        // A late packet from the dropped frame is ignored.
+        var late = new RtpPacket(false, 100, 11, 1000, 1, new byte[] { (byte)(1 << 1), 0x01, 0xDD });
+        Assert.Empty(depkt.PushPacket(late));
+    }
+
+    [Fact]
     public void HidController_Builds58ByteTouchReportMapsRotationsAndKeys()
     {
         byte[] report = HidController.BuildTouchscreenReport(

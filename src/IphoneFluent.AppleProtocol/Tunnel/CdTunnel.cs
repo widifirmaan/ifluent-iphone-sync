@@ -128,7 +128,6 @@ public sealed class CdTunnel : IAsyncDisposable, IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             _stream.Dispose();
-            _sendLock.Dispose();
         }
     }
 
@@ -137,7 +136,6 @@ public sealed class CdTunnel : IAsyncDisposable, IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             await _stream.DisposeAsync().ConfigureAwait(false);
-            _sendLock.Dispose();
         }
     }
 }

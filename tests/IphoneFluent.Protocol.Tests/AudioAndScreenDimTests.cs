@@ -191,6 +191,25 @@ public class AudioAndScreenDimTests
     }
 
     [Fact]
+    public void RtpAudioReorderBuffer_ResetsOnBackwardStreamJump()
+    {
+        var reorder = new RtpAudioReorderBuffer(maxDepth: 3, gapTimeoutMs: 5000);
+        var ready = new List<byte[]>();
+
+        reorder.Push(1000, [1], ready);
+        Assert.Single(ready);
+
+        // New stream starts with a lower sequence number; old buffer must not drop it forever.
+        reorder.Push(20, [9], ready);
+        Assert.Single(ready);
+        Assert.Equal(9, ready[0][0]);
+
+        reorder.Push(21, [10], ready);
+        Assert.Single(ready);
+        Assert.Equal(10, ready[0][0]);
+    }
+
+    [Fact]
     public void AudioOutputPresenter_ApplyLinearGain_ScalesAndMutesCleanly()
     {
         short[] half = [20000, -20000, 1000, -1000];

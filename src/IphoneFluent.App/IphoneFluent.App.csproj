@@ -40,6 +40,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\IphoneFluent.App.Core\IphoneFluent.App.Core.csproj" />
     <ProjectReference Include="..\IphoneFluent.AppleProtocol\IphoneFluent.AppleProtocol.csproj" />
     <ProjectReference Include="..\IphoneFluent.Media\IphoneFluent.Media.csproj" />
     <ProjectReference Include="..\IphoneFluent.Clipboard\IphoneFluent.Clipboard.csproj" />

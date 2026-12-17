@@ -9,12 +9,20 @@ public partial class App : Application
 {
     private static IphoneControllerService? s_controller;
     private static ConsoleCtrlDelegate? s_consoleCtrlHandler;
+    private SingleInstanceGuard? _instanceGuard;
     private Window? _window;
 
+    private const int SwRestore = 9;
     private delegate bool ConsoleCtrlDelegate(uint ctrlType);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handlerRoutine, bool add);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(nint hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hWnd);
 
     public App()
     {
@@ -38,8 +46,41 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        _instanceGuard = new SingleInstanceGuard();
+        if (!_instanceGuard.IsPrimary)
+        {
+            SingleInstanceGuard.SignalPrimary();
+            _instanceGuard.Dispose();
+            _instanceGuard = null;
+            Application.Current.Exit();
+            return;
+        }
+
         _window = new MainWindow();
         _window.Activate();
+        _instanceGuard.ListenForActivation(() =>
+        {
+            _window?.DispatcherQueue.TryEnqueue(() =>
+            {
+                try { _window.Activate(); } catch { }
+                try
+                {
+                    nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_window);
+                    if (hwnd != 0)
+                    {
+                        ShowWindow(hwnd, SwRestore);
+                        SetForegroundWindow(hwnd);
+                    }
+                }
+                catch
+                {
+                }
+                if (_window is MainWindow mw)
+                {
+                    _ = mw.ShowFromTrayAsync();
+                }
+            });
+        });
     }
 
     private static void ShutdownActiveControllerOnExit()
@@ -48,8 +89,17 @@ public partial class App : Application
         controller?.ShutdownSynchronouslyOnExit(2200);
     }
 
-    private static void OnProcessExit(object? sender, EventArgs e) =>
+    private void DisposeInstanceGuard()
+    {
+        try { _instanceGuard?.Dispose(); } catch { }
+        _instanceGuard = null;
+    }
+
+    private void OnProcessExit(object? sender, EventArgs e)
+    {
         ShutdownActiveControllerOnExit();
+        DisposeInstanceGuard();
+    }
 
     private static void OnConsoleCancelKeyPress(object? sender, ConsoleCancelEventArgs e) =>
         ShutdownActiveControllerOnExit();

@@ -21,6 +21,7 @@ public sealed class OrientationServiceClient : IAsyncDisposable, IDisposable
     private readonly IphoneSession? _session;
     private readonly SemaphoreSlim _rpcLock = new(1, 1);
     private RemoteXpcClient _xpc;
+    private int _disposeStarted;
 
     private OrientationServiceClient(RemoteXpcClient xpc, IphoneSession? session)
     {
@@ -31,7 +32,15 @@ public sealed class OrientationServiceClient : IAsyncDisposable, IDisposable
     public static async Task<OrientationServiceClient> CreateAsync(Stream stream, CancellationToken ct = default)
     {
         var xpc = new RemoteXpcClient(stream);
-        await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            xpc.Dispose();
+            throw;
+        }
         xpc.StartBackgroundPump();
         return new OrientationServiceClient(xpc, session: null);
     }
@@ -40,7 +49,15 @@ public sealed class OrientationServiceClient : IAsyncDisposable, IDisposable
     {
         var stream = await session.OpenServiceStreamAsync(RsdServiceName, ct).ConfigureAwait(false);
         var xpc = new RemoteXpcClient(stream);
-        await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            xpc.Dispose();
+            throw;
+        }
         xpc.StartBackgroundPump();
         return new OrientationServiceClient(xpc, session);
     }
@@ -102,22 +119,37 @@ public sealed class OrientationServiceClient : IAsyncDisposable, IDisposable
 
         RemoteXpcClient old = _xpc;
         Stream freshStream = await _session.OpenServiceStreamAsync(RsdServiceName, ct).ConfigureAwait(false);
-        var freshXpc = new RemoteXpcClient(freshStream);
-        await freshXpc.DoHandshakeAsync(ct).ConfigureAwait(false);
-        freshXpc.StartBackgroundPump();
+        RemoteXpcClient freshXpc;
+        try
+        {
+            freshXpc = new RemoteXpcClient(freshStream);
+            await freshXpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+            freshXpc.StartBackgroundPump();
+        }
+        catch
+        {
+            try { await freshStream.DisposeAsync().ConfigureAwait(false); } catch { }
+            throw;
+        }
         _xpc = freshXpc;
         await old.DisposeAsync().ConfigureAwait(false);
     }
 
     public void Dispose()
     {
-        _rpcLock.Dispose();
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+        {
+            return;
+        }
         _xpc.Dispose();
     }
 
     public async ValueTask DisposeAsync()
     {
-        _rpcLock.Dispose();
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+        {
+            return;
+        }
         await _xpc.DisposeAsync().ConfigureAwait(false);
     }
 }

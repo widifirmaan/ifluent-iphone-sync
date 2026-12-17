@@ -268,11 +268,17 @@ public sealed class XpcObject
             throw new FormatException($"Unexpected XPCObject version {version}.");
         }
         int offset = 8;
-        return DecodeObject(buf, ref offset);
+        return DecodeObject(buf, ref offset, 0);
     }
 
-    private static XpcObject DecodeObject(ReadOnlySpan<byte> buf, ref int offset)
+    private const int MaxNestingDepth = 64;
+
+    private static XpcObject DecodeObject(ReadOnlySpan<byte> buf, ref int offset, int depth)
     {
+        if (depth > MaxNestingDepth)
+        {
+            throw new FormatException("XPCObject nesting is too deep.");
+        }
         var kind = (XpcKind)ReadU32(buf, ref offset);
         switch (kind)
         {
@@ -321,19 +327,31 @@ public sealed class XpcObject
             case XpcKind.Array:
                 _ = ReadU32(buf, ref offset); // byte length
                 int arrCount = checked((int)ReadU32(buf, ref offset));
-                var arr = new List<XpcObject>(arrCount);
+                if (arrCount < 0 || arrCount > buf.Length)
+                {
+                    throw new FormatException("Invalid XPCObject array count.");
+                }
+                var arr = new List<XpcObject>(Math.Min(arrCount, 1024));
                 for (int i = 0; i < arrCount; i++)
                 {
-                    arr.Add(DecodeObject(buf, ref offset));
+                    arr.Add(DecodeObject(buf, ref offset, depth + 1));
                 }
                 return Array(arr);
 
             case XpcKind.Dictionary:
                 _ = ReadU32(buf, ref offset); // byte length
                 int dictCount = checked((int)ReadU32(buf, ref offset));
-                var dict = new Dictionary<string, XpcObject>(dictCount, StringComparer.Ordinal);
+                if (dictCount < 0 || dictCount > buf.Length)
+                {
+                    throw new FormatException("Invalid XPCObject dictionary count.");
+                }
+                var dict = new Dictionary<string, XpcObject>(Math.Min(dictCount, 1024), StringComparer.Ordinal);
                 for (int i = 0; i < dictCount; i++)
                 {
+                    if (offset < 0 || offset >= buf.Length)
+                    {
+                        throw new FormatException("Unexpected EOF in XPCObject.");
+                    }
                     int nulIdx = buf[offset..].IndexOf((byte)0);
                     if (nulIdx < 0)
                     {
@@ -342,13 +360,13 @@ public sealed class XpcObject
                     string key = Encoding.UTF8.GetString(buf.Slice(offset, nulIdx));
                     int consumedWithNul = nulIdx + 1;
                     offset += consumedWithNul + Padding(consumedWithNul);
-                    dict[key] = DecodeObject(buf, ref offset);
+                    dict[key] = DecodeObject(buf, ref offset, depth + 1);
                 }
                 return Dict(dict);
 
             case XpcKind.FileTransfer:
                 ulong msgId = BinaryPrimitives.ReadUInt64LittleEndian(ReadSlice(buf, ref offset, 8));
-                XpcObject inner = DecodeObject(buf, ref offset);
+                XpcObject inner = DecodeObject(buf, ref offset, depth + 1);
                 return FileTransfer(msgId, inner);
 
             default:

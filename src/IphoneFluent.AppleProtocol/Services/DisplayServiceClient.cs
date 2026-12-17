@@ -28,7 +28,15 @@ public sealed class DisplayServiceClient : IAsyncDisposable, IDisposable
     public static async Task<DisplayServiceClient> CreateAsync(Stream stream, CancellationToken ct = default)
     {
         var xpc = new RemoteXpcClient(stream);
-        await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            xpc.Dispose();
+            throw;
+        }
         xpc.StartBackgroundPump();
         return new DisplayServiceClient(xpc);
     }
@@ -143,6 +151,20 @@ public sealed class DisplayServiceClient : IAsyncDisposable, IDisposable
             ct).ConfigureAwait(false);
     }
 
+    public async Task<bool> PingAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        pingCts.CancelAfter(timeout);
+        try
+        {
+            return await _xpc.PingAndMeasureRttMsAsync(timeout, pingCts.Token).ConfigureAwait(false) is not null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
     private async Task<PlistValue> InvokeCoreDeviceAsync(
         string featureId,
         string actionId,
@@ -239,11 +261,17 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
     private uint _audioLastSrNtpMid;
     private long _audioLastSrTimestamp;
 
+    private static readonly TimeSpan LivenessInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan LivenessPingTimeout = TimeSpan.FromSeconds(2);
+    private const int MaxMissedPings = 2;
     private readonly CancellationTokenSource _cts = new();
     private Task? _rxTask;
     private Task? _rctlTask;
     private Task? _audioRxTask;
     private Task? _audioRtcpTask;
+    private Task? _livenessTask;
+    private volatile bool _waitingForKeyframe;
+    private long _lastKeyframeRequestTickMs;
     private int _disposed;
 
     private DisplayMediaStreamSession(
@@ -303,28 +331,38 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
 
             if (enableAudio)
             {
-                audioUdp = iphoneSession.Tunnel.OpenUdpSocket(DisplayServiceClient.DefaultReceiverAudioPort);
-                try
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    uint requestedAudioSsrc = DisplayServiceClient.GenerateNonZeroSsrc();
-                    (audioRtcpPort, audioOurSsrc, audioTheirSsrc) = await client.StartAudioStreamAsync(
-                        iphoneSession.Tunnel.Info.ClientAddress,
-                        audioUdp.LocalPort,
-                        iphoneSession.Tunnel.Info.ServerAddress,
-                        DisplayServiceClient.DefaultReceiverAudioPort,
-                        requestedAudioSsrc,
-                        clientSessionId,
-                        ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    audioStartupError = ex.Message;
-                    audioUdp.Dispose();
-                    audioUdp = null;
+                    audioUdp = iphoneSession.Tunnel.OpenUdpSocket(DisplayServiceClient.DefaultReceiverAudioPort);
+                    try
+                    {
+                        uint requestedAudioSsrc = DisplayServiceClient.GenerateNonZeroSsrc();
+                        (audioRtcpPort, audioOurSsrc, audioTheirSsrc) = await client.StartAudioStreamAsync(
+                            iphoneSession.Tunnel.Info.ClientAddress,
+                            audioUdp.LocalPort,
+                            iphoneSession.Tunnel.Info.ServerAddress,
+                            DisplayServiceClient.DefaultReceiverAudioPort,
+                            requestedAudioSsrc,
+                            clientSessionId,
+                            ct).ConfigureAwait(false);
+                        audioStartupError = null;
+                        break;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        audioStartupError = ex.Message;
+                        audioUdp.Dispose();
+                        audioUdp = null;
+                        if (attempt == 0)
+                        {
+                            try { await Task.Delay(250, ct).ConfigureAwait(false); }
+                            catch (OperationCanceledException) { throw; }
+                        }
+                    }
                 }
             }
 
@@ -376,6 +414,21 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
         return SendUdpBestEffortAsync(_udp, _remoteRtcpPort, pkt, _cts.Token);
     }
 
+    private void RequestKeyframeThrottled()
+    {
+        long now = Environment.TickCount64;
+        long last = Interlocked.Read(ref _lastKeyframeRequestTickMs);
+        if (now - last < 500)
+        {
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _lastKeyframeRequestTickMs, now, last) != last)
+        {
+            return;
+        }
+        _ = RequestKeyframeAsync();
+    }
+
     private void StartLoops()
     {
         _rxTask = Task.Run(() => ReceiveLoopAsync(_cts.Token));
@@ -384,6 +437,49 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
         {
             _audioRxTask = Task.Run(() => ReceiveAudioLoopAsync(_audioUdp, _cts.Token));
             _audioRtcpTask = Task.Run(() => AudioFeedbackLoopAsync(_audioUdp, _cts.Token));
+        }
+        _livenessTask = Task.Run(() => LivenessLoopAsync(_cts.Token));
+    }
+
+    private async Task LivenessLoopAsync(CancellationToken ct)
+    {
+        int missedPings = 0;
+        try
+        {
+            await Task.Delay(LivenessInterval, ct).ConfigureAwait(false);
+            while (!ct.IsCancellationRequested)
+            {
+                // Ping the HTTP/2 control channel, not the RTP stream: iOS pauses video frames
+                // while the iPhone is locked, but the control connection stays alive.
+                bool alive;
+                try
+                {
+                    alive = await _controlClient.PingAsync(LivenessPingTimeout, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    alive = false;
+                }
+                if (alive)
+                {
+                    missedPings = 0;
+                }
+                else if (++missedPings >= MaxMissedPings)
+                {
+                    StreamFaulted?.Invoke(
+                        "Display connection lost: no response from iPhone to keepalive pings.");
+                    return;
+                }
+
+                await Task.Delay(LivenessInterval, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
     }
 
@@ -414,8 +510,21 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
                 Volatile.Write(ref _highestSeq, extSeq);
 
                 var units = _depacketizer.PushPacket(in rtp);
+                if (_depacketizer.TakeLossDetected())
+                {
+                    _waitingForKeyframe = true;
+                    RequestKeyframeThrottled();
+                }
                 foreach (var au in units)
                 {
+                    if (_waitingForKeyframe)
+                    {
+                        if (!au.IsKeyframe)
+                        {
+                            continue;
+                        }
+                        _waitingForKeyframe = false;
+                    }
                     Interlocked.Increment(ref _frameCounter);
                     if (_remoteRtcpPort != 0)
                     {
@@ -491,7 +600,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
         try
         {
             await Task.Delay(100, ct).ConfigureAwait(false);
-            await RequestKeyframeAsync().ConfigureAwait(false);
+            try { await RequestKeyframeAsync().ConfigureAwait(false); } catch { }
 
             while (!ct.IsCancellationRequested)
             {
@@ -504,14 +613,18 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
                 ushort relSeq = Volatile.Read(ref _hasBaseSeq) != 0 ? unchecked((ushort)(highSeq - _baseSeq)) : (ushort)0;
                 ushort frames = unchecked((ushort)Volatile.Read(ref _frameCounter));
                 byte[] rctl = RtcpCodec.BuildRctl(_ourSsrc, clockMs, frames, relSeq);
-                await _udp.SendToAsync(_remoteRtcpPort, rctl, ct).ConfigureAwait(false);
+                await SendUdpBestEffortAsync(_udp, _remoteRtcpPort, rctl, ct).ConfigureAwait(false);
 
                 uint theirSsrc = Volatile.Read(ref _theirSsrc);
                 if (ticks % 20 == 0 && theirSsrc != 0)
                 {
                     byte[] rr = RtcpCodec.BuildLivenessAndRemb(
                         _ourSsrc, theirSsrc, highSeq, Volatile.Read(ref _lastSrNtpMid), 0, 12_000_000, "IphoneFluent");
-                    await _udp.SendToAsync(_remoteRtcpPort, rr, ct).ConfigureAwait(false);
+                    await SendUdpBestEffortAsync(_udp, _remoteRtcpPort, rr, ct).ConfigureAwait(false);
+                }
+                if (_waitingForKeyframe)
+                {
+                    RequestKeyframeThrottled();
                 }
             }
         }
@@ -539,7 +652,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
                     if (idleTicks % 4 == 0)
                     {
                         byte[] sdes = RtcpCodec.BuildSdes(_audioOurSsrc, "IphoneFluent");
-                        await audioUdp.SendToAsync(_audioRemoteRtcpPort, sdes, ct).ConfigureAwait(false);
+                        await SendUdpBestEffortAsync(audioUdp, _audioRemoteRtcpPort, sdes, ct).ConfigureAwait(false);
                     }
                     continue;
                 }
@@ -561,7 +674,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
                     srNtpMid,
                     dlsr,
                     "IphoneFluent");
-                await audioUdp.SendToAsync(_audioRemoteRtcpPort, rr, ct).ConfigureAwait(false);
+                await SendUdpBestEffortAsync(audioUdp, _audioRemoteRtcpPort, rr, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -616,6 +729,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
         if (_rctlTask is not null) { try { await _rctlTask.ConfigureAwait(false); } catch { } }
         if (_audioRxTask is not null) { try { await _audioRxTask.ConfigureAwait(false); } catch { } }
         if (_audioRtcpTask is not null) { try { await _audioRtcpTask.ConfigureAwait(false); } catch { } }
+        if (_livenessTask is not null) { try { await _livenessTask.ConfigureAwait(false); } catch { } }
         _cts.Dispose();
     }
 }

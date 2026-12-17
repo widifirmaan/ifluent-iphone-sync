@@ -78,7 +78,7 @@ public sealed class AppIconService
                     return;
                 }
                 byte[] png = await Http.GetByteArrayAsync(url).ConfigureAwait(false);
-                if (png.Length == 0)
+                if (png.Length is 0 or > 2 * 1024 * 1024)
                 {
                     NoIcon.TryAdd(id, 0);
                     return;

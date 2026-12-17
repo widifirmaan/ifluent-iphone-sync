@@ -22,6 +22,8 @@ public static class DdiManager
         Timeout = TimeSpan.FromMinutes(3)
     };
 
+    private static readonly SemaphoreSlim DownloadLock = new(1, 1);
+
     public static DdiKind? SelectKindForIosVersion(string? productVersion)
     {
         if (string.IsNullOrWhiteSpace(productVersion)) return null;
@@ -47,17 +49,12 @@ public static class DdiManager
     public static IEnumerable<string> GetCandidateCacheDirectories(DdiKind kind)
     {
         string folder = GetFolderName(kind);
+        // Only trust DDI assets stored under this app's own directory. Third-party
+        // tool caches (pymobiledevice3, other apps) are intentionally not used.
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (!string.IsNullOrEmpty(localAppData))
         {
             yield return Path.Combine(localAppData, "IphoneFluent", "ddi", folder);
-            yield return Path.Combine(localAppData, "iPhoneLink", "ddi", folder);
-        }
-
-        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (!string.IsNullOrEmpty(userProfile))
-        {
-            yield return Path.Combine(userProfile, ".pymobiledevice3", folder);
         }
     }
 
@@ -92,6 +89,22 @@ public static class DdiManager
         DdiKind kind,
         Action<int, string>? onProgress = null,
         CancellationToken ct = default)
+    {
+        await DownloadLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await EnsureDdiDownloadedCoreAsync(kind, onProgress, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            DownloadLock.Release();
+        }
+    }
+
+    private static async Task<string> EnsureDdiDownloadedCoreAsync(
+        DdiKind kind,
+        Action<int, string>? onProgress,
+        CancellationToken ct)
     {
         foreach (string dir in GetCandidateCacheDirectories(kind))
         {
@@ -130,6 +143,10 @@ public static class DdiManager
                 {
                     await src.CopyToAsync(dst, ct).ConfigureAwait(false);
                 }
+                if (!IsValidDdiFile(file, part))
+                {
+                    throw new InvalidDataException($"Downloaded DDI asset '{file}' failed integrity validation.");
+                }
                 File.Move(part, dest, overwrite: true);
             }
             catch
@@ -149,5 +166,30 @@ public static class DdiManager
 
         onProgress?.Invoke(70, $"{GetFolderName(kind)} ready to mount.");
         return targetDir;
+    }
+
+    private static bool IsValidDdiFile(string fileName, string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length == 0)
+            {
+                return false;
+            }
+            if (string.Equals(fileName, "BuildManifest.plist", StringComparison.OrdinalIgnoreCase))
+            {
+                return PlistCodec.Parse(File.ReadAllBytes(path)).AsDict() is not null;
+            }
+            if (fileName.EndsWith(".plist", StringComparison.OrdinalIgnoreCase))
+            {
+                return PlistCodec.Parse(File.ReadAllBytes(path)) is not null;
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

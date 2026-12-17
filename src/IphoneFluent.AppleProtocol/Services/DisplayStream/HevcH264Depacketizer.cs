@@ -47,6 +47,7 @@ public sealed class HevcRtpDepacketizer
     private readonly List<byte> _auBuf = new(65536);
     private bool _auIsKeyframe;
     private bool _paramsEmittedSinceIrap;
+    private bool _lossDetected;
 
     public byte[]? Vps { get; private set; }
     public byte[]? Sps { get; private set; }
@@ -54,6 +55,18 @@ public sealed class HevcRtpDepacketizer
     public uint CodedWidth { get; private set; }
     public uint CodedHeight { get; private set; }
     public VideoFrameTrim Trim { get; private set; }
+
+    /// <summary>
+    /// Returns true once when a sequence gap forced the depacketizer to drop an incomplete
+    /// access unit. Callers should request a fresh keyframe and discard non-keyframe AUs
+    /// until that keyframe arrives.
+    /// </summary>
+    public bool TakeLossDetected()
+    {
+        bool lost = _lossDetected;
+        _lossDetected = false;
+        return lost;
+    }
 
     public IReadOnlyList<VideoAccessUnit> PushPacket(in RtpPacket packet)
     {
@@ -67,19 +80,53 @@ public sealed class HevcRtpDepacketizer
         {
             return emitted;
         }
+        else if (packet.SequenceNumber != _nextSeq.Value &&
+                 _currentAuTs.HasValue && _auBuf.Count > 0 && packet.Timestamp != _currentAuTs.Value)
+        {
+            // A new frame starts while an older sequence is still missing. Do not stall in the
+            // reorder buffer: drop the incomplete frame and continue from the new frame.
+            _lossDetected = true;
+            DropCurrentAu();
+            var staleKeys = new List<ushort>();
+            foreach (var kv in _reorder)
+            {
+                if (kv.Value.Ts != packet.Timestamp)
+                {
+                    staleKeys.Add(kv.Key);
+                }
+            }
+            foreach (ushort key in staleKeys)
+            {
+                _reorder.Remove(key);
+            }
+            _nextSeq = null;
+        }
 
         _reorder[packet.SequenceNumber] = (packet.Timestamp, packet.Payload.ToArray(), packet.Marker);
+        if (!_nextSeq.HasValue)
+        {
+            _nextSeq = _reorder.Keys.First();
+        }
         DrainInOrder(emitted);
 
         if (_reorder.Count > MaxReorderBuffer)
         {
-            ResetFu();
+            _lossDetected = true;
+            DropCurrentAu();
             ushort lowest = _reorder.Keys.First();
             _nextSeq = lowest;
             DrainInOrder(emitted);
         }
 
         return emitted;
+    }
+
+    private void DropCurrentAu()
+    {
+        _auBuf.Clear();
+        _auIsKeyframe = false;
+        _currentAuTs = null;
+        ResetFu();
     }
 
     private void DrainInOrder(List<VideoAccessUnit> emitted)

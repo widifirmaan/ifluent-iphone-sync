@@ -48,7 +48,7 @@ public sealed class NotificationHistoryItem
     [System.Text.Json.Serialization.JsonIgnore]
     public Visibility FallbackIconVisibility => _iconImage is null ? Visibility.Visible : Visibility.Collapsed;
 
-    public void EnsureAppIcon(Action<NotificationHistoryItem> refresh)
+    public void EnsureAppIcon(Action<NotificationHistoryItem, string> applyIconOnUi)
     {
         if (_iconImage is not null || string.IsNullOrWhiteSpace(AppIdentifier))
         {
@@ -56,20 +56,20 @@ public sealed class NotificationHistoryItem
         }
         if (IconService.GetCachedIconPath(AppIdentifier) is { } cached)
         {
-            _iconPath = cached;
-            _iconImage = AppIconService.LoadImage(cached);
+            applyIconOnUi(this, cached);
             return;
         }
         if (IconService.HasNoIcon(AppIdentifier))
         {
             return;
         }
-        IconService.EnsureIconAsync(AppIdentifier, path =>
-        {
-            _iconPath = path;
-            _iconImage = AppIconService.LoadImage(path);
-            refresh(this);
-        });
+        IconService.EnsureIconAsync(AppIdentifier, path => applyIconOnUi(this, path));
+    }
+
+    public void ApplyIcon(string path)
+    {
+        _iconPath = path;
+        _iconImage = AppIconService.LoadImage(path);
     }
 
     public string DisplayHeadline =>
@@ -99,6 +99,9 @@ public sealed class AncsNotificationService : IAsyncDisposable
     private readonly DispatcherQueue _uiDispatcher;
     private readonly string _historyFilePath;
     private readonly object _historyFileSync = new();
+    private readonly object _historySaveSync = new();
+    private List<NotificationHistoryItem>? _latestHistorySnapshot;
+    private bool _historySaveScheduled;
     private readonly AncsDataSourceAssembler _assembler = new();
     private readonly SemaphoreSlim _cpLock = new(1, 1);
     private readonly SemaphoreSlim _attachLock = new(1, 1);
@@ -1818,7 +1821,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
                 }
             }
 
-            entry.EnsureAppIcon(RunOnUiRefresh);
+            entry.EnsureAppIcon(RunOnUiApplyIcon);
             if (existingIdx >= 0)
             {
                 Items[existingIdx] = entry;
@@ -1903,15 +1906,16 @@ public sealed class AncsNotificationService : IAsyncDisposable
         {
             foreach (var item in Items.ToList())
             {
-                item.EnsureAppIcon(RunOnUiRefresh);
+                item.EnsureAppIcon(RunOnUiApplyIcon);
             }
         });
     }
 
-    private void RunOnUiRefresh(NotificationHistoryItem item)
+    private void RunOnUiApplyIcon(NotificationHistoryItem item, string path)
     {
         RunOnUi(() =>
         {
+            item.ApplyIcon(path);
             RefreshCollectionItem(item);
             SavePersistedHistory();
         });
@@ -1984,9 +1988,49 @@ public sealed class AncsNotificationService : IAsyncDisposable
     private void SavePersistedHistory()
     {
         var snapshot = PruneExpiredItems(Items.ToList(), DateTimeOffset.UtcNow);
-        lock (_historyFileSync)
+        bool startWorker;
+        lock (_historySaveSync)
         {
-            WriteHistorySnapshotLocked(snapshot);
+            _latestHistorySnapshot = snapshot;
+            startWorker = !_historySaveScheduled;
+            _historySaveScheduled = true;
+        }
+        if (startWorker)
+        {
+            _ = Task.Run(HistoryPersistLoopAsync);
+        }
+    }
+
+    private async Task HistoryPersistLoopAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(150).ConfigureAwait(false);
+                List<NotificationHistoryItem>? snapshot;
+                lock (_historySaveSync)
+                {
+                    snapshot = _latestHistorySnapshot;
+                    _latestHistorySnapshot = null;
+                    if (snapshot is null)
+                    {
+                        _historySaveScheduled = false;
+                        return;
+                    }
+                }
+                lock (_historyFileSync)
+                {
+                    WriteHistorySnapshotLocked(snapshot);
+                }
+            }
+        }
+        catch
+        {
+            lock (_historySaveSync)
+            {
+                _historySaveScheduled = false;
+            }
         }
     }
 
@@ -2155,5 +2199,20 @@ public sealed class AncsNotificationService : IAsyncDisposable
         bool pairAcquired = false;
         try { pairAcquired = await _pairLock.WaitAsync(TimeSpan.FromMilliseconds(400)).ConfigureAwait(false); } catch { }
         if (pairAcquired) { _pairLock.Release(); _pairLock.Dispose(); }
+
+        List<NotificationHistoryItem>? pendingSnapshot;
+        lock (_historySaveSync)
+        {
+            pendingSnapshot = _latestHistorySnapshot;
+            _latestHistorySnapshot = null;
+            _historySaveScheduled = false;
+        }
+        if (pendingSnapshot is not null)
+        {
+            lock (_historyFileSync)
+            {
+                WriteHistorySnapshotLocked(pendingSnapshot);
+            }
+        }
     }
 }

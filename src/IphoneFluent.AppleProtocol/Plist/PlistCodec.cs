@@ -24,6 +24,8 @@ public static class PlistCodec
         return ParseXml(text);
     }
 
+    private const int MaxNestingDepth = 64;
+
     public static PlistValue ParseXml(string xml)
     {
         var settings = new XmlReaderSettings
@@ -36,7 +38,7 @@ public static class PlistCodec
         var doc = XDocument.Load(reader);
         XElement? root = doc.Root?.Elements().FirstOrDefault()
             ?? throw new FormatException("Empty XML plist.");
-        return ReadXmlNode(root);
+        return ReadXmlNode(root, 0);
     }
 
     public static byte[] ToXmlBytes(PlistValue value)
@@ -52,92 +54,10 @@ public static class PlistCodec
 
     public static byte[] ToBinaryBytes(PlistValue root)
     {
-        var objects = new List<PlistValue>();
-        var objectIndices = new Dictionary<PlistValue, int>();
-
-        int Intern(PlistValue val)
-        {
-            // Keep collections distinct while deduplicating identical scalars.
-            if (val.Kind is not PlistKind.Array and not PlistKind.Dictionary &&
-                objectIndices.TryGetValue(val, out int existing))
-            {
-                return existing;
-            }
-            int idx = objects.Count;
-            objects.Add(val);
-            if (val.Kind is not PlistKind.Array and not PlistKind.Dictionary)
-            {
-                objectIndices[val] = idx;
-            }
-            if (val.Kind == PlistKind.Array)
-            {
-                foreach (var child in val.ArrayValue!)
-                {
-                    Intern(child);
-                }
-            }
-            else if (val.Kind == PlistKind.Dictionary)
-            {
-                foreach (var (k, _) in val.DictValue!)
-                {
-                    Intern(PlistValue.String(k));
-                }
-                foreach (var (_, v) in val.DictValue!)
-                {
-                    Intern(v);
-                }
-            }
-            return idx;
-        }
-
-        Intern(root);
-        int objRefSize = objects.Count switch
-        {
-            <= 0xFF => 1,
-            <= 0xFFFF => 2,
-            _ => 4
-        };
-
         using var ms = new MemoryStream();
         ms.Write(BinaryMagic);
-        var offsets = new long[objects.Count];
 
-        // Track index mapping recursively in deterministic DFS order matching Intern.
-        int cursor = 0;
-        Dictionary<int, int> collectionObjOrder = new();
-        int AssignOrder(PlistValue val)
-        {
-            if (val.Kind is not PlistKind.Array and not PlistKind.Dictionary)
-            {
-                return objectIndices[val];
-            }
-            int myIdx = cursor;
-            cursor++;
-            collectionObjOrder[myIdx] = myIdx;
-            if (val.Kind == PlistKind.Array)
-            {
-                foreach (var child in val.ArrayValue!)
-                {
-                    AssignOrder(child);
-                }
-            }
-            else
-            {
-                foreach (var (k, _) in val.DictValue!)
-                {
-                    // Scalar strings use objectIndices directly.
-                    _ = k;
-                }
-                foreach (var (_, v) in val.DictValue!)
-                {
-                    AssignOrder(v);
-                }
-            }
-            return myIdx;
-        }
-        _ = collectionObjOrder;
-
-        // Re-collect using explicit per-node table so array/dict object references match exact indices.
+        // Collect in deterministic DFS order; deduplicate identical scalars, keep collections distinct.
         var flatList = new List<PlistValue>();
         var scalarMap = new Dictionary<PlistValue, int>();
         var nodeIndex = new Dictionary<object, int>();
@@ -181,13 +101,13 @@ public static class PlistCodec
         }
 
         CollectFlat(root);
-        objRefSize = flatList.Count switch
+        int objRefSize = flatList.Count switch
         {
             <= 0xFF => 1,
             <= 0xFFFF => 2,
             _ => 4
         };
-        offsets = new long[flatList.Count];
+        var offsets = new long[flatList.Count];
 
         int LookupRef(PlistValue val)
         {
@@ -246,9 +166,15 @@ public static class PlistCodec
         {
             throw new FormatException("Invalid binary plist integer sizes.");
         }
-        if (offsetTableOffset + numObjects * (ulong)offsetIntSize > (ulong)(bytes.Length - 32))
+        ulong dataLen = (ulong)(bytes.Length - 32);
+        if (offsetTableOffset > dataLen ||
+            numObjects > (dataLen - offsetTableOffset) / (ulong)offsetIntSize)
         {
             throw new FormatException("Binary plist offset table out of bounds.");
+        }
+        if (topObject >= numObjects)
+        {
+            throw new FormatException("Binary plist top object index out of bounds.");
         }
 
         var offsets = new ulong[numObjects];
@@ -259,7 +185,7 @@ public static class PlistCodec
         }
 
         var visited = new HashSet<ulong>();
-        return ReadBinaryObject(bytes, offsets, objRefSize, topObject, visited);
+        return ReadBinaryObject(bytes, offsets, objRefSize, topObject, visited, 0);
     }
 
     private static PlistValue ReadBinaryObject(
@@ -267,8 +193,13 @@ public static class PlistCodec
         ulong[] offsets,
         int objRefSize,
         ulong objIndex,
-        HashSet<ulong> visited)
+        HashSet<ulong> visited,
+        int depth)
     {
+        if (depth > MaxNestingDepth)
+        {
+            throw new FormatException("Binary plist nesting is too deep.");
+        }
         if (objIndex >= (ulong)offsets.Length)
         {
             throw new FormatException($"Binary plist object index {objIndex} out of range.");
@@ -280,7 +211,12 @@ public static class PlistCodec
 
         try
         {
-            int off = (int)offsets[objIndex];
+            ulong rawOff = offsets[objIndex];
+            if (rawOff >= (ulong)bytes.Length)
+            {
+                throw new FormatException($"Binary plist object offset {rawOff} out of bounds.");
+            }
+            int off = (int)rawOff;
             byte marker = bytes[off];
             int high = (marker >> 4) & 0x0F;
             int low = marker & 0x0F;
@@ -300,8 +236,8 @@ public static class PlistCodec
                 0x5 => ReadBinaryAscii(bytes, off, low),
                 0x6 => ReadBinaryUtf16(bytes, off, low),
                 0x8 => ReadBinaryUid(bytes, off, low),
-                0xA => ReadBinaryArray(bytes, offsets, objRefSize, off, low, visited),
-                0xD => ReadBinaryDict(bytes, offsets, objRefSize, off, low, visited),
+                0xA => ReadBinaryArray(bytes, offsets, objRefSize, off, low, visited, depth + 1),
+                0xD => ReadBinaryDict(bytes, offsets, objRefSize, off, low, visited, depth + 1),
                 _ => throw new FormatException($"Unsupported bplist marker 0x{marker:X2}.")
             };
         }
@@ -311,26 +247,51 @@ public static class PlistCodec
         }
     }
 
+    private static ReadOnlySpan<byte> ReadBinarySlice(ReadOnlySpan<byte> bytes, int start, long length)
+    {
+        if (start < 0 || length < 0 || length > bytes.Length - start)
+        {
+            throw new FormatException("Binary plist truncated or length out of bounds.");
+        }
+        return bytes.Slice(start, (int)length);
+    }
+
     private static (int Length, int HeaderSize) ReadBinaryLength(ReadOnlySpan<byte> bytes, int off, int low)
     {
         if (low != 0x0F)
         {
             return (low, 1);
         }
+        if (off + 2 > bytes.Length)
+        {
+            throw new FormatException("Binary plist length marker truncated.");
+        }
         byte intMarker = bytes[off + 1];
         int intPow = intMarker & 0x0F;
+        if (intPow > 3)
+        {
+            throw new FormatException($"Unsupported bplist length int power {intPow}.");
+        }
         int byteCount = 1 << intPow;
-        ulong val = ReadBigEndianUInt(bytes.Slice(off + 2, byteCount));
+        ulong val = ReadBigEndianUInt(ReadBinarySlice(bytes, off + 2, byteCount));
+        if (val > int.MaxValue)
+        {
+            throw new FormatException("Binary plist length exceeds supported range.");
+        }
         return ((int)val, 2 + byteCount);
     }
 
     private static PlistValue ReadBinaryInt(ReadOnlySpan<byte> bytes, int off, int low)
     {
+        if (low > 4)
+        {
+            throw new FormatException($"Unsupported bplist integer size exponent {low}.");
+        }
         int byteCount = 1 << low;
         if (byteCount == 16)
         {
-            ulong hi = ReadBigEndianUInt(bytes.Slice(off + 1, 8));
-            ulong lo = ReadBigEndianUInt(bytes.Slice(off + 9, 8));
+            ulong hi = ReadBigEndianUInt(ReadBinarySlice(bytes, off + 1, 8));
+            ulong lo = ReadBigEndianUInt(ReadBinarySlice(bytes, off + 9, 8));
             if (hi == 0 && lo > long.MaxValue)
             {
                 return PlistValue.UInteger(lo);
@@ -339,7 +300,7 @@ public static class PlistCodec
                 ? PlistValue.Integer((long)lo)
                 : PlistValue.Integer(unchecked((long)lo));
         }
-        ulong raw = ReadBigEndianUInt(bytes.Slice(off + 1, byteCount));
+        ulong raw = ReadBigEndianUInt(ReadBinarySlice(bytes, off + 1, byteCount));
         if (byteCount == 8 && (raw & (1UL << 63)) != 0)
         {
             return PlistValue.Integer(unchecked((long)raw));
@@ -349,21 +310,29 @@ public static class PlistCodec
 
     private static PlistValue ReadBinaryReal(ReadOnlySpan<byte> bytes, int off, int low)
     {
+        if (low > 3)
+        {
+            throw new FormatException($"Unsupported bplist real size exponent {low}.");
+        }
         int byteCount = 1 << low;
         if (byteCount == 4)
         {
-            return PlistValue.Real(BinaryPrimitives.ReadSingleBigEndian(bytes.Slice(off + 1, 4)));
+            return PlistValue.Real(BinaryPrimitives.ReadSingleBigEndian(ReadBinarySlice(bytes, off + 1, 4)));
         }
         if (byteCount == 8)
         {
-            return PlistValue.Real(BinaryPrimitives.ReadDoubleBigEndian(bytes.Slice(off + 1, 8)));
+            return PlistValue.Real(BinaryPrimitives.ReadDoubleBigEndian(ReadBinarySlice(bytes, off + 1, 8)));
         }
         throw new FormatException($"Unsupported bplist real size {byteCount}.");
     }
 
     private static PlistValue ReadBinaryDate(ReadOnlySpan<byte> bytes, int off)
     {
-        double secs = BinaryPrimitives.ReadDoubleBigEndian(bytes.Slice(off + 1, 8));
+        double secs = BinaryPrimitives.ReadDoubleBigEndian(ReadBinarySlice(bytes, off + 1, 8));
+        if (double.IsNaN(secs) || double.IsInfinity(secs))
+        {
+            throw new FormatException("Invalid binary plist date value.");
+        }
         long wholeSecs = (long)Math.Truncate(secs);
         return PlistValue.Date(AppleEpoch.AddSeconds(wholeSecs));
     }
@@ -371,55 +340,63 @@ public static class PlistCodec
     private static PlistValue ReadBinaryData(ReadOnlySpan<byte> bytes, int off, int low)
     {
         var (len, hdr) = ReadBinaryLength(bytes, off, low);
-        return PlistValue.Data(bytes.Slice(off + hdr, len).ToArray());
+        return PlistValue.Data(ReadBinarySlice(bytes, off + hdr, len).ToArray());
     }
 
     private static PlistValue ReadBinaryAscii(ReadOnlySpan<byte> bytes, int off, int low)
     {
         var (len, hdr) = ReadBinaryLength(bytes, off, low);
-        return PlistValue.String(Encoding.ASCII.GetString(bytes.Slice(off + hdr, len)));
+        return PlistValue.String(Encoding.ASCII.GetString(ReadBinarySlice(bytes, off + hdr, len)));
     }
 
     private static PlistValue ReadBinaryUtf16(ReadOnlySpan<byte> bytes, int off, int low)
     {
         var (charCount, hdr) = ReadBinaryLength(bytes, off, low);
-        return PlistValue.String(Encoding.BigEndianUnicode.GetString(bytes.Slice(off + hdr, charCount * 2)));
+        return PlistValue.String(Encoding.BigEndianUnicode.GetString(ReadBinarySlice(bytes, off + hdr, (long)charCount * 2)));
     }
 
     private static PlistValue ReadBinaryUid(ReadOnlySpan<byte> bytes, int off, int low)
     {
         int byteCount = low + 1;
-        return PlistValue.UInteger(ReadBigEndianUInt(bytes.Slice(off + 1, byteCount)));
+        return PlistValue.UInteger(ReadBigEndianUInt(ReadBinarySlice(bytes, off + 1, byteCount)));
     }
 
     private static PlistValue ReadBinaryArray(
-        ReadOnlySpan<byte> bytes, ulong[] offsets, int objRefSize, int off, int low, HashSet<ulong> visited)
+        ReadOnlySpan<byte> bytes, ulong[] offsets, int objRefSize, int off, int low, HashSet<ulong> visited, int depth)
     {
         var (count, hdr) = ReadBinaryLength(bytes, off, low);
-        var items = new List<PlistValue>(count);
         int basePos = off + hdr;
+        if (basePos < 0 || basePos > bytes.Length || (long)count * objRefSize > bytes.Length - basePos)
+        {
+            throw new FormatException("Binary plist array out of bounds.");
+        }
+        var items = new List<PlistValue>(Math.Min(Math.Max(0, count), 4096));
         for (int i = 0; i < count; i++)
         {
             ulong refIdx = ReadBigEndianUInt(bytes.Slice(basePos + i * objRefSize, objRefSize));
-            items.Add(ReadBinaryObject(bytes, offsets, objRefSize, refIdx, visited));
+            items.Add(ReadBinaryObject(bytes, offsets, objRefSize, refIdx, visited, depth));
         }
         return PlistValue.Array(items);
     }
 
     private static PlistValue ReadBinaryDict(
-        ReadOnlySpan<byte> bytes, ulong[] offsets, int objRefSize, int off, int low, HashSet<ulong> visited)
+        ReadOnlySpan<byte> bytes, ulong[] offsets, int objRefSize, int off, int low, HashSet<ulong> visited, int depth)
     {
         var (count, hdr) = ReadBinaryLength(bytes, off, low);
-        var dict = new Dictionary<string, PlistValue>(count, StringComparer.Ordinal);
         int keysBase = off + hdr;
+        if (keysBase < 0 || keysBase > bytes.Length || (long)count * objRefSize * 2 > bytes.Length - keysBase)
+        {
+            throw new FormatException("Binary plist dictionary out of bounds.");
+        }
+        var dict = new Dictionary<string, PlistValue>(Math.Min(Math.Max(0, count), 4096), StringComparer.Ordinal);
         int valsBase = keysBase + count * objRefSize;
         for (int i = 0; i < count; i++)
         {
             ulong keyIdx = ReadBigEndianUInt(bytes.Slice(keysBase + i * objRefSize, objRefSize));
             ulong valIdx = ReadBigEndianUInt(bytes.Slice(valsBase + i * objRefSize, objRefSize));
-            string key = ReadBinaryObject(bytes, offsets, objRefSize, keyIdx, visited).AsString()
+            string key = ReadBinaryObject(bytes, offsets, objRefSize, keyIdx, visited, depth).AsString()
                 ?? throw new FormatException("Dictionary key in bplist is not a string.");
-            dict[key] = ReadBinaryObject(bytes, offsets, objRefSize, valIdx, visited);
+            dict[key] = ReadBinaryObject(bytes, offsets, objRefSize, valIdx, visited, depth);
         }
         return PlistValue.Dict(dict);
     }
@@ -562,12 +539,16 @@ public static class PlistCodec
         ms.Write(buf[(8 - byteCount)..]);
     }
 
-    private static PlistValue ReadXmlNode(XElement elem)
+    private static PlistValue ReadXmlNode(XElement elem, int depth)
     {
+        if (depth > MaxNestingDepth)
+        {
+            throw new FormatException("XML plist nesting is too deep.");
+        }
         return elem.Name.LocalName switch
         {
-            "dict" => ReadXmlDict(elem),
-            "array" => PlistValue.Array(elem.Elements().Select(ReadXmlNode).ToList()),
+            "dict" => ReadXmlDict(elem, depth + 1),
+            "array" => PlistValue.Array(elem.Elements().Select(e => ReadXmlNode(e, depth + 1)).ToList()),
             "string" => PlistValue.String(elem.Value),
             "integer" => ReadXmlInteger(elem.Value),
             "real" => PlistValue.Real(double.Parse(elem.Value, CultureInfo.InvariantCulture)),
@@ -590,7 +571,7 @@ public static class PlistCodec
         return u <= long.MaxValue ? PlistValue.Integer((long)u) : PlistValue.UInteger(u);
     }
 
-    private static PlistValue ReadXmlDict(XElement elem)
+    private static PlistValue ReadXmlDict(XElement elem, int depth)
     {
         var dict = new Dictionary<string, PlistValue>(StringComparer.Ordinal);
         string? pendingKey = null;
@@ -602,7 +583,7 @@ public static class PlistCodec
             }
             else if (pendingKey is not null)
             {
-                dict[pendingKey] = ReadXmlNode(child);
+                dict[pendingKey] = ReadXmlNode(child, depth);
                 pendingKey = null;
             }
         }

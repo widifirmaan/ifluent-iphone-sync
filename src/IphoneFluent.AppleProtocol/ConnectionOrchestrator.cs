@@ -322,7 +322,7 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
 
             // Ensure iOS 17-26 Personalized DDI via Lockdown mobile_image_mounter if needed
             var ddiKind = DdiManager.SelectKindForIosVersion(productVer);
-            UserspaceIpv6TunnelStack stack;
+            UserspaceIpv6TunnelStack? stack = null;
             RsdHandshake rsd;
             try
             {
@@ -336,7 +336,16 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
                 onProgress?.Invoke(82, "Opening CoreDevice USB tunnel...");
                 var cdpEp = await lockdown.StartServiceAsync(CoreDeviceProxyServiceName, pairRecord.EscrowBag, ct).ConfigureAwait(false);
                 Stream cdpStream = await OpenLockdownServiceStreamAsync(usbDeviceId, cdpEp, pairRecord, ct).ConfigureAwait(false);
-                var cdTunnel = await CdTunnel.HandshakeAsync(cdpStream, ct).ConfigureAwait(false);
+                CdTunnel cdTunnel;
+                try
+                {
+                    cdTunnel = await CdTunnel.HandshakeAsync(cdpStream, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    try { await cdpStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                    throw;
+                }
                 stack = new UserspaceIpv6TunnelStack(cdTunnel);
 
                 onProgress?.Invoke(88, "Performing RemoteXPC RSD handshake...");
@@ -348,42 +357,58 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
                     await EnsureCryptexDdiInstalledAsync(stack, rsd, onProgress, ct).ConfigureAwait(false);
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex)
             {
+                if (stack is not null)
+                {
+                    await stack.DisposeAsync().ConfigureAwait(false);
+                }
+                if (ex is OperationCanceledException)
+                {
+                    throw;
+                }
                 throw new UsbSetupStepException(
                     "Developer Image / CoreDevice Setup Failed",
                     $"Failed to mount Developer Disk Image or open CoreDevice tunnel for \"{devName}\". Unlock your iPhone, verify Windows has internet access for DDI download, and click Retry.",
                     ex);
             }
 
-            if (!string.IsNullOrWhiteSpace(bluetoothMac))
+            try
             {
-                _vault.UpdateBluetoothMac(udid, bluetoothMac);
-            }
-
-            if (requestPinSetupAsync is not null)
-            {
-                var stored = _vault.LoadDevice(udid);
-                if (stored is null || (!stored.NoPin && string.IsNullOrEmpty(stored.Pin)))
+                if (!string.IsNullOrWhiteSpace(bluetoothMac))
                 {
-                    SetPhase(ConnectionPhase.WaitingForPinSetup, "Enter iPhone passcode for Wi-Fi auto-unlock...");
-                    var (pin, noPin) = await requestPinSetupAsync(udid, devName).ConfigureAwait(false);
-                    _vault.SaveDevicePin(udid, pin, noPin);
+                    _vault.UpdateBluetoothMac(udid, bluetoothMac);
                 }
-            }
 
-            // Probe for Wi-Fi IP over LAN mDNS or usbmuxd Network entry so wireless hint is warm before unplug
-            string? wifiIp = await TryDetectWifiIpAsync(udid, ct).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(wifiIp))
+                if (requestPinSetupAsync is not null)
+                {
+                    var stored = _vault.LoadDevice(udid);
+                    if (stored is null || (!stored.NoPin && string.IsNullOrEmpty(stored.Pin)))
+                    {
+                        SetPhase(ConnectionPhase.WaitingForPinSetup, "Enter iPhone passcode for Wi-Fi auto-unlock...");
+                        var (pin, noPin) = await requestPinSetupAsync(udid, devName).ConfigureAwait(false);
+                        _vault.SaveDevicePin(udid, pin, noPin);
+                    }
+                }
+
+                // Probe for Wi-Fi IP over LAN mDNS or usbmuxd Network entry so wireless hint is warm before unplug
+                string? wifiIp = await TryDetectWifiIpAsync(udid, ct).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(wifiIp))
+                {
+                    _vault.UpdateLastWifiEndpoint(udid, wifiIp, 0);
+                }
+
+                SetPhase(ConnectionPhase.ConnectedUsb, $"USB setup complete for {devName} (iOS {productVer}).");
+                onProgress?.Invoke(92, "USB setup verified.");
+
+                var info = new ConnectedDeviceInfo(udid, devName, productType, productVer, ecid, ConnectionTransportKind.Usb, wifiIp, devMode, bluetoothMac);
+                return new IphoneSession(info, stack, rsd);
+            }
+            catch
             {
-                _vault.UpdateLastWifiEndpoint(udid, wifiIp, 0);
+                await stack.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
-
-            SetPhase(ConnectionPhase.ConnectedUsb, $"USB setup complete for {devName} (iOS {productVer}).");
-            onProgress?.Invoke(92, "USB setup verified.");
-
-            var info = new ConnectedDeviceInfo(udid, devName, productType, productVer, ecid, ConnectionTransportKind.Usb, wifiIp, devMode, bluetoothMac);
-            return new IphoneSession(info, stack, rsd);
         }
     }
 
@@ -586,19 +611,31 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
 
         onProgress?.Invoke(65, $"Opening {transportLabel} TLS-PSK CDTunnel on port {tunnelPort}...");
         var dataTcp = CreateLowLatencyTcpClient();
-        using (var dataConnectCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        UserspaceIpv6TunnelStack? stack = null;
+        try
         {
-            dataConnectCts.CancelAfter(TimeSpan.FromSeconds(4));
-            await dataTcp.ConnectAsync(target.IpAddress, tunnelPort, dataConnectCts.Token).ConfigureAwait(false);
-        }
+            using (var dataConnectCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                dataConnectCts.CancelAfter(TimeSpan.FromSeconds(4));
+                await dataTcp.ConnectAsync(target.IpAddress, tunnelPort, dataConnectCts.Token).ConfigureAwait(false);
+            }
 
-        var tlsStream = await TlsPskStream.AuthenticateAsClientAsync(dataTcp.GetStream(), tunnelPsk, ct).ConfigureAwait(false);
-        var cdTunnel = await CdTunnel.HandshakeAsync(tlsStream, ct).ConfigureAwait(false);
-        var stack = new UserspaceIpv6TunnelStack(cdTunnel);
+            var tlsStream = await TlsPskStream.AuthenticateAsClientAsync(dataTcp.GetStream(), tunnelPsk, ct).ConfigureAwait(false);
+            CdTunnel cdTunnel;
+            try
+            {
+                cdTunnel = await CdTunnel.HandshakeAsync(tlsStream, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                try { await tlsStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                throw;
+            }
+            stack = new UserspaceIpv6TunnelStack(cdTunnel);
 
-        onProgress?.Invoke(82, "Performing Wireless RemoteXPC RSD handshake...");
-        await using var rsdStream = await stack.OpenTcpStreamAsync(cdTunnel.Info.ServerRsdPort, ct).ConfigureAwait(false);
-        var rsd = await RsdHandshake.PerformAsync(rsdStream, ct).ConfigureAwait(false);
+            onProgress?.Invoke(82, "Performing Wireless RemoteXPC RSD handshake...");
+            await using var rsdStream = await stack.OpenTcpStreamAsync(cdTunnel.Info.ServerRsdPort, ct).ConfigureAwait(false);
+            var rsd = await RsdHandshake.PerformAsync(rsdStream, ct).ConfigureAwait(false);
 
         if (usingTailscale)
         {
@@ -620,9 +657,19 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
             DeveloperModeEnabled: true,
             BluetoothMac: record.BluetoothMac);
 
-        SetPhase(ConnectionPhase.ConnectedWifi, $"Connected over {transportLabel} ({info.Name} @ {target.IpAddress}).");
-        onProgress?.Invoke(100, $"Connected via {transportLabel}.");
-        return new IphoneSession(info, stack, rsd);
+            SetPhase(ConnectionPhase.ConnectedWifi, $"Connected over {transportLabel} ({info.Name} @ {target.IpAddress}).");
+            onProgress?.Invoke(100, $"Connected via {transportLabel}.");
+            return new IphoneSession(info, stack, rsd);
+        }
+        catch
+        {
+            dataTcp.Dispose();
+            if (stack is not null)
+            {
+                await stack.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
+        }
     }
 
     private static async Task<MdnsDiscoveredEndpoint?> ProbeLanTargetAsync(

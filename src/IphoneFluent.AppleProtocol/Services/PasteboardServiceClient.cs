@@ -829,7 +829,15 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
     public static async Task<PasteboardServiceClient> CreateAsync(Stream stream, CancellationToken ct = default)
     {
         var xpc = new RemoteXpcClient(stream);
-        await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            xpc.Dispose();
+            throw;
+        }
         xpc.StartBackgroundPump();
         return new PasteboardServiceClient(xpc);
     }

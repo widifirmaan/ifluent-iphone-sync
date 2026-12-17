@@ -10,8 +10,15 @@ public readonly record struct TunnelUdpDatagram(ushort RemotePort, byte[] Payloa
 
 public sealed class TunnelUdpSocket : IDisposable
 {
+    private const int InboundCapacity = 512;
     private readonly UserspaceIpv6TunnelStack _stack;
-    private readonly Channel<TunnelUdpDatagram> _inbound = Channel.CreateUnbounded<TunnelUdpDatagram>();
+    private readonly Channel<TunnelUdpDatagram> _inbound = Channel.CreateBounded<TunnelUdpDatagram>(
+        new BoundedChannelOptions(InboundCapacity)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
 
     internal TunnelUdpSocket(UserspaceIpv6TunnelStack stack, ushort localPort)
     {
@@ -29,6 +36,8 @@ public sealed class TunnelUdpSocket : IDisposable
 
     internal void Enqueue(ushort remotePort, byte[] payload) =>
         _inbound.Writer.TryWrite(new TunnelUdpDatagram(remotePort, payload));
+
+    internal void Fail(Exception ex) => _inbound.Writer.TryComplete(ex);
 
     public void Dispose()
     {
@@ -69,9 +78,22 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
 
     public async Task<Stream> OpenTcpStreamAsync(ushort remotePort, CancellationToken ct = default)
     {
-        ushort localPort = NextEphemeralPort();
-        var stream = new TunnelTcpStream(this, localPort, remotePort, _mss);
-        _tcpStreams[(localPort, remotePort)] = stream;
+        TunnelTcpStream? stream = null;
+        ushort localPort = 0;
+        for (int attempt = 0; attempt < 16384; attempt++)
+        {
+            localPort = NextEphemeralPort(udp: false);
+            stream = new TunnelTcpStream(this, localPort, remotePort, _mss);
+            if (_tcpStreams.TryAdd((localPort, remotePort), stream))
+            {
+                break;
+            }
+            stream = null;
+        }
+        if (stream is null)
+        {
+            throw new InvalidOperationException("No free ephemeral TCP port available.");
+        }
         try
         {
             await stream.ConnectAsync(ct).ConfigureAwait(false);
@@ -87,13 +109,26 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
 
     public TunnelUdpSocket OpenUdpSocket(ushort? localPort = null)
     {
-        ushort port = localPort ?? NextEphemeralPort();
-        var sock = new TunnelUdpSocket(this, port);
-        if (!_udpSockets.TryAdd(port, sock))
+        if (localPort is ushort fixedPort)
         {
-            throw new InvalidOperationException($"Tunnel UDP port {port} is already bound.");
+            var sock = new TunnelUdpSocket(this, fixedPort);
+            if (!_udpSockets.TryAdd(fixedPort, sock))
+            {
+                throw new InvalidOperationException($"Tunnel UDP port {fixedPort} is already bound.");
+            }
+            return sock;
         }
-        return sock;
+
+        for (int attempt = 0; attempt < 16384; attempt++)
+        {
+            ushort port = NextEphemeralPort(udp: true);
+            var sock = new TunnelUdpSocket(this, port);
+            if (_udpSockets.TryAdd(port, sock))
+            {
+                return sock;
+            }
+        }
+        throw new InvalidOperationException("No free ephemeral UDP port available.");
     }
 
     internal void ReleaseUdpSocket(ushort localPort) => _udpSockets.TryRemove(localPort, out _);
@@ -148,10 +183,21 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
         return _tunnel.SendPacketAsync(pkt, ct);
     }
 
-    private ushort NextEphemeralPort()
+    private ushort NextEphemeralPort(bool udp)
     {
-        int next = Interlocked.Increment(ref _ephemeralPort);
-        return (ushort)(49152 + (next & 0x3FFF));
+        for (int attempt = 0; attempt < 16384; attempt++)
+        {
+            int next = Interlocked.Increment(ref _ephemeralPort);
+            ushort port = (ushort)(49152 + (next & 0x3FFF));
+            bool inUse = udp
+                ? _udpSockets.ContainsKey(port)
+                : _tcpStreams.Keys.Any(k => k.Local == port);
+            if (!inUse)
+            {
+                return port;
+            }
+        }
+        throw new InvalidOperationException("No free ephemeral port available.");
     }
 
     private async Task PumpAsync(CancellationToken ct)
@@ -201,6 +247,10 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
             {
                 s.Fail(ex);
             }
+            foreach (var u in _udpSockets.Values)
+            {
+                u.Fail(ex);
+            }
         }
     }
 
@@ -224,11 +274,15 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
         }
         try { _pumpCts.Cancel(); } catch (ObjectDisposedException) { }
         foreach (var sock in _udpSockets.Values) sock.Dispose();
-        foreach (var s in _tcpStreams.Values)
+        var streams = _tcpStreams.Values.ToArray();
+        foreach (var s in streams)
         {
             s.Fail(new ObjectDisposedException(nameof(UserspaceIpv6TunnelStack)));
-            await s.DisposeAsync().ConfigureAwait(false);
         }
+        await Task.WhenAll(streams.Select(async s =>
+        {
+            try { await s.DisposeAsync().ConfigureAwait(false); } catch { }
+        })).ConfigureAwait(false);
         await _tunnel.DisposeAsync().ConfigureAwait(false);
         try { await _pumpTask.ConfigureAwait(false); } catch { }
         _pumpCts.Dispose();
@@ -237,22 +291,51 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
     internal sealed class TunnelTcpStream : Stream
     {
         private const ushort AdvertisedWindow = 65535;
+        private const int InitialRtoMs = 250;
+        private const int MaxRtoMs = 4000;
+        private const int MaxRetransmits = 8;
+        private const int RxChunkCapacity = 256;
+        private const int MaxOutOfOrderSegments = 256;
+        private const int MaxOutOfOrderBytes = 4 * 1024 * 1024;
+
+        private sealed class SentSegment
+        {
+            public required uint Seq;
+            public required byte[] Data;
+            public required TcpHeaderFlags Flags;
+            public int RtoMs = InitialRtoMs;
+            public int Retransmits;
+            public long NextRetryMs;
+            public int Length => Data.Length + ((Flags & (TcpHeaderFlags.Syn | TcpHeaderFlags.Fin)) != 0 ? 1 : 0);
+        }
+
         private readonly UserspaceIpv6TunnelStack _stack;
         private readonly ushort _localPort;
         private readonly ushort _remotePort;
         private readonly ushort _mss;
 
-        private readonly Channel<byte[]> _rxChunks = Channel.CreateUnbounded<byte[]>();
+        private readonly Channel<byte[]> _rxChunks = Channel.CreateBounded<byte[]>(
+            new BoundedChannelOptions(RxChunkCapacity)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.Wait
+            });
         private readonly SemaphoreSlim _txLock = new(1, 1);
         private readonly SemaphoreSlim _rxReadLock = new(1, 1);
         private readonly TaskCompletionSource _synAckTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _finReceivedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _stateLock = new();
+        private readonly List<SentSegment> _unacked = new();
+        private readonly Dictionary<uint, byte[]> _outOfOrder = new();
+        private readonly CancellationTokenSource _rtoCts = new();
 
         private TaskCompletionSource<uint> _ackProgressTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private uint _sndUna;
         private uint _sndNxt;
         private uint _rcvNxt;
+        private uint? _pendingFinSeq;
+        private long _outOfOrderBytes;
         private ushort _remoteWindow = 65535;
         private bool _connected;
         private bool _remoteClosed;
@@ -270,22 +353,42 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
             uint isn = BitConverter.ToUInt32(RandomNumberGenerator.GetBytes(4));
             _sndUna = isn;
             _sndNxt = isn;
+            _ = Task.Run(() => RetransmitLoopAsync(_rtoCts.Token));
         }
 
         internal async Task ConnectAsync(CancellationToken ct)
         {
             uint synSeq = _sndNxt;
             _sndNxt++;
-            await _stack.SendTcpSegmentAsync(
-                _localPort, _remotePort,
-                synSeq, 0,
-                TcpHeaderFlags.Syn, AdvertisedWindow,
-                ReadOnlyMemory<byte>.Empty, _mss, ct).ConfigureAwait(false);
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
             using var reg = timeoutCts.Token.Register(() => _synAckTcs.TrySetCanceled(timeoutCts.Token));
-            await _synAckTcs.Task.ConfigureAwait(false);
+
+            int rto = InitialRtoMs;
+            while (true)
+            {
+                if (_synAckTcs.Task.IsCompleted)
+                {
+                    await _synAckTcs.Task.ConfigureAwait(false);
+                    return;
+                }
+
+                await _stack.SendTcpSegmentAsync(
+                    _localPort, _remotePort,
+                    synSeq, 0,
+                    TcpHeaderFlags.Syn, AdvertisedWindow,
+                    ReadOnlyMemory<byte>.Empty, _mss, timeoutCts.Token).ConfigureAwait(false);
+
+                Task delay = Task.Delay(rto, timeoutCts.Token);
+                Task completed = await Task.WhenAny(_synAckTcs.Task, delay).ConfigureAwait(false);
+                if (completed == _synAckTcs.Task)
+                {
+                    await _synAckTcs.Task.ConfigureAwait(false);
+                    return;
+                }
+                rto = Math.Min(rto * 2, MaxRtoMs);
+            }
         }
 
         internal void OnInboundSegment(TunnelPacketCodec.ParsedTcp tcp)
@@ -301,7 +404,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                     var resetEx = new IOException($"TCP connection reset by peer on port {_remotePort}.");
                     _fault ??= resetEx;
                     _synAckTcs.TrySetException(resetEx);
-                    _rxChunks.Writer.TryComplete();
+                    _rxChunks.Writer.TryComplete(resetEx);
                     _ackProgressTcs.TrySetException(resetEx);
                     return;
                 }
@@ -312,6 +415,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                     {
                         _sndUna = tcp.AckNumber;
                         _remoteWindow = Math.Max(tcp.Window, (ushort)1024);
+                        RemoveAckedLocked(_sndUna);
                         var prev = _ackProgressTcs;
                         _ackProgressTcs = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
                         prev.TrySetResult(_sndUna);
@@ -335,33 +439,28 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                 {
                     if (tcp.Payload.Length > 0)
                     {
-                        if (tcp.SequenceNumber == _rcvNxt)
-                        {
-                            byte[] copy = tcp.Payload.ToArray();
-                            _rcvNxt += (uint)copy.Length;
-                            _rxChunks.Writer.TryWrite(copy);
-                        }
-                        seqForAck = _sndNxt;
-                        ackToSend = _rcvNxt;
-                        sendAck = true;
+                        ReceivePayloadLocked(tcp.SequenceNumber, tcp.Payload.Span);
                     }
 
                     if ((tcp.Flags & TcpHeaderFlags.Fin) != 0 && !_remoteClosed)
                     {
-                        _remoteClosed = true;
-                        if (tcp.SequenceNumber == _rcvNxt)
+                        uint finSeq = tcp.SequenceNumber + (uint)tcp.Payload.Length;
+                        int finDiff = (int)(finSeq - _rcvNxt);
+                        if (finDiff == 0)
                         {
-                            _rcvNxt++;
+                            CloseFromPeerLocked();
                         }
-                        else if (tcp.Payload.Length == 0)
+                        else if (finDiff > 0)
                         {
-                            _rcvNxt = tcp.SequenceNumber + 1;
+                            _pendingFinSeq = finSeq;
                         }
+                    }
+
+                    if (tcp.Payload.Length > 0 || (tcp.Flags & TcpHeaderFlags.Fin) != 0)
+                    {
                         seqForAck = _sndNxt;
                         ackToSend = _rcvNxt;
                         sendAck = true;
-                        _rxChunks.Writer.TryComplete();
-                        _finReceivedTcs.TrySetResult();
                     }
                 }
             }
@@ -371,6 +470,170 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                 _ = _stack.SendTcpSegmentBestEffortAsync(
                     _localPort, _remotePort, seqForAck, ackToSend,
                     TcpHeaderFlags.Ack, AdvertisedWindow, ReadOnlyMemory<byte>.Empty);
+            }
+        }
+
+        private void ReceivePayloadLocked(uint seq, ReadOnlySpan<byte> payload)
+        {
+            int diff = (int)(seq - _rcvNxt);
+            if (diff < 0)
+            {
+                int skip = -diff;
+                if (skip >= payload.Length)
+                {
+                    // Duplicate segment; ACK will tell the peer where we are.
+                    return;
+                }
+                AcceptInOrderLocked(payload[skip..].ToArray());
+                return;
+            }
+
+            if (diff == 0)
+            {
+                AcceptInOrderLocked(payload.ToArray());
+                return;
+            }
+
+            if (SeqAfter(seq, _rcvNxt + 1024 * 1024))
+            {
+                // Too far ahead of the receive window.
+                return;
+            }
+
+            if (_outOfOrder.ContainsKey(seq))
+            {
+                return;
+            }
+            if (_outOfOrder.Count >= MaxOutOfOrderSegments ||
+                _outOfOrderBytes + payload.Length > MaxOutOfOrderBytes)
+            {
+                return;
+            }
+            byte[] copy = payload.ToArray();
+            _outOfOrder[seq] = copy;
+            _outOfOrderBytes += copy.Length;
+        }
+
+        private void AcceptInOrderLocked(byte[] chunk)
+        {
+            if (!_rxChunks.Writer.TryWrite(chunk))
+            {
+                // Receive buffer is full; do not advance so the peer retransmits.
+                return;
+            }
+            _rcvNxt += (uint)chunk.Length;
+            DrainOutOfOrderLocked();
+            if (_pendingFinSeq is uint finSeq && finSeq == _rcvNxt)
+            {
+                _pendingFinSeq = null;
+                CloseFromPeerLocked();
+            }
+        }
+
+        private void DrainOutOfOrderLocked()
+        {
+            while (_outOfOrder.TryGetValue(_rcvNxt, out var next))
+            {
+                _outOfOrder.Remove(_rcvNxt);
+                _outOfOrderBytes -= next.Length;
+                if (!_rxChunks.Writer.TryWrite(next))
+                {
+                    _outOfOrder[_rcvNxt] = next;
+                    _outOfOrderBytes += next.Length;
+                    return;
+                }
+                _rcvNxt += (uint)next.Length;
+            }
+        }
+
+        private void CloseFromPeerLocked()
+        {
+            if (_remoteClosed)
+            {
+                return;
+            }
+            _remoteClosed = true;
+            _rcvNxt++;
+            _rxChunks.Writer.TryComplete();
+            _finReceivedTcs.TrySetResult();
+        }
+
+        private void RemoveAckedLocked(uint ackNumber)
+        {
+            for (int i = _unacked.Count - 1; i >= 0; i--)
+            {
+                var seg = _unacked[i];
+                uint segEnd = seg.Seq + (uint)seg.Length;
+                if (!SeqAfter(segEnd, ackNumber))
+                {
+                    _unacked.RemoveAt(i);
+                }
+            }
+        }
+
+        private async Task RetransmitLoopAsync(CancellationToken ct)
+        {
+            var due = new List<(uint Seq, uint Ack, TcpHeaderFlags Flags, byte[] Data)>();
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    await Task.Delay(50, ct).ConfigureAwait(false);
+                    due.Clear();
+                    Exception? timeoutEx = null;
+                    lock (_stateLock)
+                    {
+                        if (_fault is not null)
+                        {
+                            _unacked.Clear();
+                            continue;
+                        }
+                        if (!_connected || _unacked.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        long now = Environment.TickCount64;
+                        for (int i = _unacked.Count - 1; i >= 0; i--)
+                        {
+                            var seg = _unacked[i];
+                            if (now < seg.NextRetryMs)
+                            {
+                                continue;
+                            }
+                            seg.Retransmits++;
+                            if (seg.Retransmits > MaxRetransmits)
+                            {
+                                timeoutEx = new TimeoutException($"TCP segment on port {_remotePort} was not acknowledged after retries.");
+                                break;
+                            }
+                            seg.RtoMs = Math.Min(seg.RtoMs * 2, MaxRtoMs);
+                            seg.NextRetryMs = now + seg.RtoMs;
+                            due.Add((seg.Seq, _rcvNxt, seg.Flags, seg.Data));
+                        }
+                    }
+
+                    if (timeoutEx is not null)
+                    {
+                        Fail(timeoutEx);
+                        continue;
+                    }
+
+                    foreach (var seg in due)
+                    {
+                        if (ct.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        await _stack.SendTcpSegmentBestEffortAsync(
+                            _localPort, _remotePort,
+                            seg.Seq, seg.Ack, seg.Flags, AdvertisedWindow,
+                            seg.Data, null, ct).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
             }
         }
 
@@ -417,6 +680,13 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                             segSeq = _sndNxt;
                             segAck = _rcvNxt;
                             _sndNxt += (uint)segLen;
+                            _unacked.Add(new SentSegment
+                            {
+                                Seq = segSeq,
+                                Data = buffer.Slice(pos, segLen).ToArray(),
+                                Flags = TcpHeaderFlags.Ack | TcpHeaderFlags.Psh,
+                                NextRetryMs = Environment.TickCount64 + InitialRtoMs
+                            });
                         }
                     }
 
@@ -502,6 +772,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
             if (disposing && Interlocked.Exchange(ref _disposedState, 1) == 0)
             {
                 Fail(new ObjectDisposedException(nameof(TunnelTcpStream)));
+                try { _rtoCts.Cancel(); } catch { }
                 try
                 {
                     uint finSeq;
@@ -511,18 +782,18 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                         finSeq = _sndNxt++;
                         finAck = _rcvNxt;
                     }
+                    using var finCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
                     _stack.SendTcpSegmentAsync(
                         _localPort, _remotePort,
                         finSeq, finAck,
                         TcpHeaderFlags.Fin | TcpHeaderFlags.Ack, AdvertisedWindow,
-                        ReadOnlyMemory<byte>.Empty).GetAwaiter().GetResult();
+                        ReadOnlyMemory<byte>.Empty, null, finCts.Token).GetAwaiter().GetResult();
                 }
                 catch
                 {
                 }
                 _stack.ReleaseTcpStream(_localPort, _remotePort);
-                try { _txLock.Dispose(); } catch { }
-                try { _rxReadLock.Dispose(); } catch { }
+                try { _rtoCts.Dispose(); } catch { }
             }
             base.Dispose(disposing);
         }
@@ -532,6 +803,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
             if (Interlocked.Exchange(ref _disposedState, 1) == 0)
             {
                 Fail(new ObjectDisposedException(nameof(TunnelTcpStream)));
+                try { _rtoCts.Cancel(); } catch { }
                 try
                 {
                     uint finSeq;
@@ -541,18 +813,18 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                         finSeq = _sndNxt++;
                         finAck = _rcvNxt;
                     }
+                    using var finCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
                     await _stack.SendTcpSegmentAsync(
                         _localPort, _remotePort,
                         finSeq, finAck,
                         TcpHeaderFlags.Fin | TcpHeaderFlags.Ack, AdvertisedWindow,
-                        ReadOnlyMemory<byte>.Empty).ConfigureAwait(false);
+                        ReadOnlyMemory<byte>.Empty, null, finCts.Token).ConfigureAwait(false);
                 }
                 catch
                 {
                 }
                 _stack.ReleaseTcpStream(_localPort, _remotePort);
-                try { _txLock.Dispose(); } catch { }
-                try { _rxReadLock.Dispose(); } catch { }
+                try { _rtoCts.Dispose(); } catch { }
             }
             GC.SuppressFinalize(this);
         }

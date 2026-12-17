@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 
 namespace IphoneFluent.App.Services;
@@ -335,6 +337,11 @@ public sealed class TailscaleService
                 await src.CopyToAsync(dst, ct).ConfigureAwait(false);
             }
 
+            if (!VerifyInstallerSignature(msiPath))
+            {
+                throw new InvalidOperationException("Downloaded Tailscale installer failed Authenticode signature verification.");
+            }
+
             onStatusLine?.Invoke("Running Tailscale installer (approve Windows UAC prompt if asked)...");
             var psi = new ProcessStartInfo("msiexec.exe", $"/i \"{msiPath}\" /passive /norestart")
             {
@@ -383,6 +390,108 @@ public sealed class TailscaleService
         }
         return FindTailscaleCliPath();
     }
+
+    /// <summary>
+    /// Verifies that a downloaded installer carries a valid Authenticode signature
+    /// and is signed by Tailscale before it is executed with elevation.
+    /// </summary>
+    internal static bool VerifyInstallerSignature(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var cert = X509Certificate2.CreateFromSignedFile(filePath);
+            string subject = cert.Subject ?? string.Empty;
+            if (!subject.Contains("Tailscale", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        return WinVerifyTrustFile(filePath);
+    }
+
+    private static bool WinVerifyTrustFile(string filePath)
+    {
+        Guid action = new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE"); // WINTRUST_ACTION_GENERIC_VERIFY_V2
+        var fileInfo = new WinTrustFileInfo(filePath);
+        int fileInfoSize = Marshal.SizeOf<WinTrustFileInfo>();
+        nint pFile = Marshal.AllocHGlobal(fileInfoSize);
+        try
+        {
+            Marshal.StructureToPtr(fileInfo, pFile, false);
+            var data = new WinTrustData
+            {
+                cbStruct = (uint)Marshal.SizeOf<WinTrustData>(),
+                dwUIChoice = 2, // WTD_UI_NONE
+                fdwRevocationChecks = 0, // WTD_REVOKE_NONE
+                dwUnionChoice = 1, // WTD_CHOICE_FILE
+                pFile = pFile,
+                dwStateAction = 1, // WTD_STATEACTION_VERIFY
+                dwProvFlags = 0x00001000, // WTD_CACHE_ONLY_URL_RETRIEVAL
+                dwUIContext = 0
+            };
+            int hr = WinVerifyTrust(nint.Zero, ref action, ref data);
+            data.dwStateAction = 2; // WTD_STATEACTION_CLOSE
+            _ = WinVerifyTrust(nint.Zero, ref action, ref data);
+            return hr == 0;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            try { Marshal.DestroyStructure<WinTrustFileInfo>(pFile); } catch { }
+            Marshal.FreeHGlobal(pFile);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WinTrustFileInfo
+    {
+        public uint cbStruct;
+        public string pcwszFilePath;
+        public nint hFile;
+        public nint pgKnownSubject;
+
+        public WinTrustFileInfo(string path)
+        {
+            cbStruct = (uint)Marshal.SizeOf<WinTrustFileInfo>();
+            pcwszFilePath = path;
+            hFile = nint.Zero;
+            pgKnownSubject = nint.Zero;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinTrustData
+    {
+        public uint cbStruct;
+        public nint pPolicyCallbackData;
+        public nint pSIPClientData;
+        public uint dwUIChoice;
+        public uint fdwRevocationChecks;
+        public uint dwUnionChoice;
+        public nint pFile;
+        public uint dwStateAction;
+        public nint hWVTStateData;
+        public nint pwszURLReference;
+        public uint dwProvFlags;
+        public uint dwUIContext;
+        public nint pSignatureSettings;
+    }
+
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+    private static extern int WinVerifyTrust(nint hwnd, ref Guid pgActionID, ref WinTrustData pWVTData);
 
     private static string? FindExecutableOnPath(string exeName)
     {

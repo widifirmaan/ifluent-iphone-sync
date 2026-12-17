@@ -74,7 +74,10 @@ public static class ImageTranscoder
 
     public static async Task<byte[]> EncodeRgbaToPngAsync(ReadOnlyMemory<byte> rgba, int width, int height)
     {
-        if (width <= 0 || height <= 0 || rgba.Length < width * height * 4)
+        if (width <= 0 || height <= 0)
+            throw new ArgumentException("Image width and height must be positive.");
+        long required = (long)width * height * 4;
+        if (required > int.MaxValue - 54 || rgba.Length < required)
             throw new ArgumentException("RGBA buffer is smaller than width*height*4.");
         byte[] bmp = BuildBmp32(rgba, width, height);
         return await TranscodeToPngAsync(bmp).ConfigureAwait(false);

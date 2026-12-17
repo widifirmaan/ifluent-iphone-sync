@@ -394,6 +394,11 @@ public sealed class D3D11VideoPresenter : IDisposable
         get { lock (_sync) return _externalBlackScreenLocked; }
     }
 
+    public long FramesPresented
+    {
+        get { lock (_sync) return _framesPresented; }
+    }
+
     /// <summary>
     /// Suppresses external lock/unlock transitions during explicit controller Lock/Unlock commands
     /// so fade-to-black transitions don't bounce the lock indicator.
@@ -750,19 +755,30 @@ public sealed class D3D11VideoPresenter : IDisposable
                 }
             }
 
-            using IMFSample inputSample = CreateInputSample(annexBData, sampleTimeHns);
             try
             {
-                _decoder!.ProcessInput(0, inputSample, 0);
-            }
-            catch (SharpGenException ex) when (ex.ResultCode == MfResultCode.Notaccepting)
-            {
-                // Drain pending output frames first, then retry input once.
-                presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize, ref notifyExternalLock);
-                _decoder!.ProcessInput(0, inputSample, 0);
-            }
+                using IMFSample inputSample = CreateInputSample(annexBData, sampleTimeHns);
+                try
+                {
+                    _decoder!.ProcessInput(0, inputSample, 0);
+                }
+                catch (SharpGenException ex) when (ex.ResultCode == MfResultCode.Notaccepting)
+                {
+                    // Drain pending output frames first, then retry input once.
+                    presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize, ref notifyExternalLock);
+                    _decoder!.ProcessInput(0, inputSample, 0);
+                }
 
-            presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize, ref notifyExternalLock);
+                presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize, ref notifyExternalLock);
+            }
+            catch (SharpGenException)
+            {
+                // A corrupt or non-decodable access unit must not kill the receive loop.
+                // Reset the decoder so the next keyframe can resume playback.
+                ReleaseDecoderLocked();
+                ReleaseVideoProcessorLocked();
+                return false;
+            }
         }
 
         if (notifySize.HasValue)
@@ -1205,10 +1221,6 @@ public sealed class D3D11VideoPresenter : IDisposable
                     contentBottom = analysis.ContentBottom;
                 }
 
-                if (analyzed && isBlack)
-                {
-                    return _cpuNv12Texture;
-                }
             }
 
             if (_cpuNv12Texture is null ||
@@ -1237,6 +1249,11 @@ public sealed class D3D11VideoPresenter : IDisposable
                     texDesc.BindFlags = BindFlags.ShaderResource;
                     _cpuNv12Texture = _device.CreateTexture2D(texDesc);
                 }
+            }
+
+            if (analyzed && isBlack)
+            {
+                return _cpuNv12Texture;
             }
 
             MappedSubresource mapped = _context.Map(_cpuNv12Texture, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);

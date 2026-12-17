@@ -54,7 +54,9 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
     private readonly SemaphoreSlim _rpcLock = new(1, 1);
     private readonly SemaphoreSlim _localSyncLock = new(1, 1);
     private readonly SemaphoreSlim _clientSwapLock = new(1, 1);
+    private readonly SemaphoreSlim _snapshotLock = new(1, 1);
     private readonly object _ctsLock = new();
+    private readonly object _stateLock = new();
 
     private IphoneSession? _session;
     private PasteboardServiceClient? _pushClient;
@@ -81,8 +83,27 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
     public event Action<string>? SyncWarning;
     public event Action<ClipboardTransferProgress>? TransferProgressChanged;
 
-    internal long? LastSeenChangeCount => _lastSeenChangeCount;
-    internal string? LastSyncedFromIphoneHash => _lastSyncedFromIphoneHash;
+    internal long? LastSeenChangeCount { get { lock (_stateLock) return _lastSeenChangeCount; } }
+    internal string? LastSyncedFromIphoneHash { get { lock (_stateLock) return _lastSyncedFromIphoneHash; } }
+
+    private void ResetSyncState()
+    {
+        lock (_stateLock)
+        {
+            _lastSeenChangeCount = null;
+            _lastSelfSetChangeCount = null;
+            _lastPushedLocalHash = null;
+            _lastSyncedFromIphoneHash = null;
+        }
+    }
+
+    private void SetSyncedFromIphoneHash(string hash)
+    {
+        lock (_stateLock)
+        {
+            _lastSyncedFromIphoneHash = hash;
+        }
+    }
 
     public async Task AttachAsync(IphoneSession session, CancellationToken ct = default)
     {
@@ -90,10 +111,7 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
         _inbox.PruneOlderThan(TimeSpan.FromHours(12));
 
         _session = session;
-        _lastSeenChangeCount = null;
-        _lastSelfSetChangeCount = null;
-        _lastPushedLocalHash = null;
-        _lastSyncedFromIphoneHash = null;
+        ResetSyncState();
 
         _pcBridge.LocalClipboardChanged -= OnLocalClipboardChanged;
         _pcBridge.LocalClipboardChanged += OnLocalClipboardChanged;
@@ -178,7 +196,7 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
         bool swapLockTaken = false;
         try
         {
-            swapLockTaken = await _clientSwapLock.WaitAsync(TimeSpan.FromMilliseconds(350)).ConfigureAwait(false);
+            swapLockTaken = await _clientSwapLock.WaitAsync(TimeSpan.FromMilliseconds(1500)).ConfigureAwait(false);
         }
         catch (ObjectDisposedException)
         {
@@ -223,10 +241,7 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
     public async Task ResetStateAsync(bool allowUiDispatch = true)
     {
         await DetachAsync(allowUiDispatch).ConfigureAwait(false);
-        _lastSeenChangeCount = null;
-        _lastSelfSetChangeCount = null;
-        _lastPushedLocalHash = null;
-        _lastSyncedFromIphoneHash = null;
+        ResetSyncState();
         _inbox.ClearInbox();
         lock (History)
         {
@@ -266,13 +281,16 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
 
     internal bool ShouldSkipDuplicatePush(string hash)
     {
-        bool alreadyPushedFromPc =
-            string.Equals(hash, _lastPushedLocalHash, StringComparison.Ordinal) &&
-            _lastSelfSetChangeCount.HasValue &&
-            (_lastSeenChangeCount is null || _lastSeenChangeCount == _lastSelfSetChangeCount);
-        bool alreadyOnIphoneFromPull =
-            string.Equals(hash, _lastSyncedFromIphoneHash, StringComparison.Ordinal);
-        return alreadyPushedFromPc || alreadyOnIphoneFromPull;
+        lock (_stateLock)
+        {
+            bool alreadyPushedFromPc =
+                string.Equals(hash, _lastPushedLocalHash, StringComparison.Ordinal) &&
+                _lastSelfSetChangeCount.HasValue &&
+                (_lastSeenChangeCount is null || _lastSeenChangeCount == _lastSelfSetChangeCount);
+            bool alreadyOnIphoneFromPull =
+                string.Equals(hash, _lastSyncedFromIphoneHash, StringComparison.Ordinal);
+            return alreadyPushedFromPc || alreadyOnIphoneFromPull;
+        }
     }
 
     private static string? ComputePayloadHash(PcClipboardPayload payload) => payload switch
@@ -597,14 +615,17 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
 
     private void RecordSelfSetChangeCount(long? newChangeCount, string? localHash = null)
     {
-        if (newChangeCount.HasValue)
+        lock (_stateLock)
         {
-            _lastSelfSetChangeCount = newChangeCount.Value;
-        }
-        if (!string.IsNullOrEmpty(localHash))
-        {
-            _lastPushedLocalHash = localHash;
-            _lastSyncedFromIphoneHash = null;
+            if (newChangeCount.HasValue)
+            {
+                _lastSelfSetChangeCount = newChangeCount.Value;
+            }
+            if (!string.IsNullOrEmpty(localHash))
+            {
+                _lastPushedLocalHash = localHash;
+                _lastSyncedFromIphoneHash = null;
+            }
         }
     }
 
@@ -761,6 +782,7 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
 
                 // 1. Non-blocking XPC PULL every 25s keeps _rpcClient alive & catches any missed change.
                 //    If _rpcLock is busy (e.g. an 80 MB upload/resolve is in flight), skip cleanly instead of blocking.
+                PasteboardSnapshot? pulledSnapshot = null;
                 if (await _rpcLock.WaitAsync(0, ct).ConfigureAwait(false))
                 {
                     try
@@ -773,12 +795,11 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
                         }
                         else
                         {
-                            var snap = await rpc.PullAsync(
+                            pulledSnapshot = await rpc.PullAsync(
                                     PasteboardDataPolicy.Threshold(InlineThresholdBytes),
                                     ct: ct,
                                     timeout: TimeSpan.FromSeconds(6))
                                 .ConfigureAwait(false);
-                            await ProcessIncomingIphoneSnapshotAsync(snap, ct).ConfigureAwait(false);
                         }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -801,6 +822,10 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
                     {
                         try { _rpcLock.Release(); } catch (ObjectDisposedException) { }
                     }
+                }
+                if (pulledSnapshot is not null)
+                {
+                    await ProcessIncomingIphoneSnapshotAsync(pulledSnapshot, ct).ConfigureAwait(false);
                 }
 
                 // 2. XPC-level AUTONOTIFY refresh every 50s keeps _pushClient active without tearing down TCP.
@@ -866,23 +891,37 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
 
     internal async Task ProcessIncomingIphoneSnapshotAsync(PasteboardSnapshot snapshot, CancellationToken ct)
     {
-        if (snapshot.ChangeCount.HasValue && _lastSeenChangeCount.HasValue &&
-            snapshot.ChangeCount.Value < _lastSeenChangeCount.Value)
+        await _snapshotLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            // Out-of-order stale pull/push: never let an older snapshot overwrite newer state or dedup hashes.
-            return;
+            lock (_stateLock)
+            {
+                if (snapshot.ChangeCount.HasValue && _lastSeenChangeCount.HasValue &&
+                    snapshot.ChangeCount.Value < _lastSeenChangeCount.Value)
+                {
+                    // Out-of-order stale pull/push: never let an older snapshot overwrite newer state or dedup hashes.
+                    return;
+                }
+                if (snapshot.ChangeCount.HasValue &&
+                    (_lastSeenChangeCount == snapshot.ChangeCount.Value ||
+                     _lastSelfSetChangeCount == snapshot.ChangeCount.Value))
+                {
+                    _lastSeenChangeCount = snapshot.ChangeCount;
+                    return;
+                }
+            }
+            bool handled = await HandleIphoneSnapshotAsync(snapshot, ct).ConfigureAwait(false);
+            if (handled)
+            {
+                lock (_stateLock)
+                {
+                    _lastSeenChangeCount = snapshot.ChangeCount;
+                }
+            }
         }
-        if (snapshot.ChangeCount.HasValue &&
-            (_lastSeenChangeCount == snapshot.ChangeCount.Value ||
-             _lastSelfSetChangeCount == snapshot.ChangeCount.Value))
+        finally
         {
-            _lastSeenChangeCount = snapshot.ChangeCount;
-            return;
-        }
-        bool handled = await HandleIphoneSnapshotAsync(snapshot, ct).ConfigureAwait(false);
-        if (handled)
-        {
-            _lastSeenChangeCount = snapshot.ChangeCount;
+            _snapshotLock.Release();
         }
     }
 
@@ -1055,7 +1094,7 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
                 {
                     _loopGuard.RecordSync(LoopGuard.ComputePayloadHash(previewPng, "image"), ClipboardOrigin.IPhone, now);
                 }
-                _lastSyncedFromIphoneHash = fileHash;
+                SetSyncedFromIphoneHash(fileHash);
                 await _pcBridge.SetFileAsync(finalPath, previewPng).ConfigureAwait(false);
 
                 AddHistory(new ClipboardHistoryEntry(
@@ -1096,7 +1135,7 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
             {
                 _loopGuard.RecordSync(pngHash, ClipboardOrigin.IPhone, now);
             }
-            _lastSyncedFromIphoneHash = rawHash;
+            SetSyncedFromIphoneHash(rawHash);
 
             await _pcBridge.SetFileAsync(finalPath, pngBytes).ConfigureAwait(false);
 
@@ -1122,7 +1161,7 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
             if (_loopGuard.ShouldSuppressEcho(textHash, ClipboardOrigin.IPhone, now)) return true;
 
             _loopGuard.RecordSync(textHash, ClipboardOrigin.IPhone, now);
-            _lastSyncedFromIphoneHash = textHash;
+            SetSyncedFromIphoneHash(textHash);
             await _pcBridge.SetTextAsync(text).ConfigureAwait(false);
 
             AddHistory(new ClipboardHistoryEntry(

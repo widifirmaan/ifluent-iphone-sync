@@ -56,8 +56,24 @@ public sealed class DeviceSecretVault
         {
             string path = GetDeviceFilePath(udid);
             if (!File.Exists(path)) return null;
-            var raw = JsonSerializer.Deserialize<PersistedDeviceDto>(File.ReadAllText(path, Encoding.UTF8));
-            return raw is null ? null : FromDto(raw);
+            try
+            {
+                var raw = JsonSerializer.Deserialize<PersistedDeviceDto>(File.ReadAllText(path, Encoding.UTF8));
+                return raw is null ? null : FromDto(raw);
+            }
+            catch
+            {
+                // Corrupted JSON or unreadable DPAPI payload: quarantine the file and treat it as missing.
+                try
+                {
+                    string quarantine = path + ".corrupt";
+                    File.Move(path, quarantine, overwrite: true);
+                }
+                catch
+                {
+                }
+                return null;
+            }
         }
     }
 
@@ -224,9 +240,9 @@ public sealed class DeviceSecretVault
                 Identifier = record.RemotePairingIdentity.Identifier,
                 PublicKeyBase64 = Convert.ToBase64String(record.RemotePairingIdentity.PublicKey),
                 ProtectedPrivateKeyBase64 = ProtectBytes(record.RemotePairingIdentity.PrivateKey),
-                AltIrkBase64 = record.RemotePairingIdentity.AltIrk is null
+                ProtectedAltIrkBase64 = record.RemotePairingIdentity.AltIrk is null
                     ? null
-                    : Convert.ToBase64String(record.RemotePairingIdentity.AltIrk),
+                    : ProtectBytes(record.RemotePairingIdentity.AltIrk),
                 AccountId = record.RemotePairingIdentity.AccountId
             },
         ProtectedLockdownRecordBase64 = record.LockdownPairRecordXml is null
@@ -255,9 +271,11 @@ public sealed class DeviceSecretVault
                 dto.RemotePairing.Identifier,
                 Convert.FromBase64String(dto.RemotePairing.PublicKeyBase64),
                 UnprotectBytes(dto.RemotePairing.ProtectedPrivateKeyBase64),
-                string.IsNullOrEmpty(dto.RemotePairing.AltIrkBase64)
-                    ? null
-                    : Convert.FromBase64String(dto.RemotePairing.AltIrkBase64),
+                !string.IsNullOrEmpty(dto.RemotePairing.ProtectedAltIrkBase64)
+                    ? UnprotectBytes(dto.RemotePairing.ProtectedAltIrkBase64)
+                    : (string.IsNullOrEmpty(dto.RemotePairing.AltIrkBase64)
+                        ? null
+                        : Convert.FromBase64String(dto.RemotePairing.AltIrkBase64)),
                 dto.RemotePairing.AccountId),
         LockdownPairRecordXml = string.IsNullOrEmpty(dto.ProtectedLockdownRecordBase64)
             ? null
@@ -306,6 +324,7 @@ public sealed class DeviceSecretVault
         public string PublicKeyBase64 { get; set; } = string.Empty;
         public string ProtectedPrivateKeyBase64 { get; set; } = string.Empty;
         public string? AltIrkBase64 { get; set; }
+        public string? ProtectedAltIrkBase64 { get; set; }
         public string? AccountId { get; set; }
     }
 }

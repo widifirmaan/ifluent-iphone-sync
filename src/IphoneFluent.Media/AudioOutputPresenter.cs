@@ -128,7 +128,6 @@ public sealed unsafe class ZlaacEldDecoder : IDisposable
             Path.Combine(baseDir, "zlaac.dll"),
             Path.Combine(baseDir, "Native", "zlaac.dll"),
             Path.Combine(baseDir, "RuntimeDeps", "zlaac.dll"),
-            Path.Combine(Environment.CurrentDirectory, "zlaac.dll"),
         ];
 
         return candidates.FirstOrDefault(File.Exists);
@@ -251,6 +250,15 @@ public sealed class RtpAudioReorderBuffer
 
         if (delta < 0)
         {
+            if (delta < -64)
+            {
+                // Big backward jump: a new stream restarted with a lower sequence number.
+                _pending.Clear();
+                _nextSeq = unchecked((ushort)(seq + 1));
+                _lastGapTick = Stopwatch.GetTimestamp();
+                readyPayloads.Add(payload);
+                return;
+            }
             // Late or duplicate packet
             DroppedPackets++;
             return;
@@ -782,6 +790,15 @@ public sealed class AudioOutputPresenter : IDisposable
                     }
                 }
             }
+        }
+    }
+
+    public void ResetStreamBuffer()
+    {
+        lock (_sync)
+        {
+            _batchCount = 0;
+            _reorder.Reset();
         }
     }
 

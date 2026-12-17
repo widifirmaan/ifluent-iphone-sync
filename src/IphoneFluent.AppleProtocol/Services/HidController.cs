@@ -145,18 +145,35 @@ public sealed class HidController : IAsyncDisposable
 
     public static async Task<HidController> ConnectAsync(IphoneSession session, CancellationToken ct = default)
     {
-        var indigoStream = await session.OpenServiceStreamAsync(IndigoRsdServiceName, ct).ConfigureAwait(false);
-        var indigoXpc = new RemoteXpcClient(indigoStream);
-        await indigoXpc.DoHandshakeAsync(ct).ConfigureAwait(false);
-        indigoXpc.StartBackgroundPump();
+        RemoteXpcClient? indigoXpc = null;
+        RemoteXpcClient? uniXpc = null;
+        try
+        {
+            var indigoStream = await session.OpenServiceStreamAsync(IndigoRsdServiceName, ct).ConfigureAwait(false);
+            indigoXpc = new RemoteXpcClient(indigoStream);
+            await indigoXpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+            indigoXpc.StartBackgroundPump();
 
-        var uniStream = await session.OpenServiceStreamAsync(UniversalHidRsdServiceName, ct).ConfigureAwait(false);
-        var uniXpc = new RemoteXpcClient(uniStream);
-        await uniXpc.DoHandshakeAsync(ct).ConfigureAwait(false);
-        uniXpc.StartBackgroundPump();
+            var uniStream = await session.OpenServiceStreamAsync(UniversalHidRsdServiceName, ct).ConfigureAwait(false);
+            uniXpc = new RemoteXpcClient(uniStream);
+            await uniXpc.DoHandshakeAsync(ct).ConfigureAwait(false);
+            uniXpc.StartBackgroundPump();
 
-        await Task.Delay(IndigoFreshOpenSettleMs, ct).ConfigureAwait(false);
-        return new HidController(indigoXpc, uniXpc, session);
+            await Task.Delay(IndigoFreshOpenSettleMs, ct).ConfigureAwait(false);
+            return new HidController(indigoXpc, uniXpc, session);
+        }
+        catch
+        {
+            if (uniXpc is not null)
+            {
+                await uniXpc.DisposeAsync().ConfigureAwait(false);
+            }
+            if (indigoXpc is not null)
+            {
+                await indigoXpc.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
+        }
     }
 
     public static (ushort X, ushort Y) MapNormalizedToIos(double normX, double normY, int rotationDegrees)
@@ -186,7 +203,7 @@ public sealed class HidController : IAsyncDisposable
         BinaryPrimitives.WriteUInt16LittleEndian(r.AsSpan(6, 2), y);
         r[40] = 0x02;
 
-        ulong ts = (timestamp48 ?? (ulong)Stopwatch.GetTimestamp() * 1000UL) & ((1UL << 48) - 1);
+        ulong ts = timestamp48 ?? GetMonotonicMachTicks48();
         Span<byte> tsBytes = stackalloc byte[8];
         BinaryPrimitives.WriteUInt64LittleEndian(tsBytes, ts);
         tsBytes[..6].CopyTo(r.AsSpan(44, 6));
@@ -205,7 +222,7 @@ public sealed class HidController : IAsyncDisposable
             }
         }
 
-        ulong ts = timestamp48 ?? GetMonotonicNs48();
+        ulong ts = timestamp48 ?? GetMonotonicMachTicks48();
         Span<byte> tsBytes = stackalloc byte[8];
         BinaryPrimitives.WriteUInt64LittleEndian(tsBytes, ts);
         tsBytes[..6].CopyTo(report.AsSpan(31, 6));
@@ -215,10 +232,15 @@ public sealed class HidController : IAsyncDisposable
     public static byte[] BuildConsumerReport3B(ushort usage) =>
         [0x02, (byte)(usage & 0xFF), (byte)(usage >> 8)];
 
-    private static ulong GetMonotonicNs48()
+    private static readonly long TimestampOrigin = Stopwatch.GetTimestamp();
+
+    // HID report timestamps must use the phone's Mach absolute timebase (24 MHz ticks).
+    // A wrong unit makes iOS scale every press duration: a normal tap becomes a long press.
+    private static ulong GetMonotonicMachTicks48()
     {
-        ulong ns = (ulong)(Stopwatch.GetTimestamp() * (1_000_000_000.0 / Stopwatch.Frequency));
-        return ns & ((1UL << 48) - 1);
+        long delta = Stopwatch.GetTimestamp() - TimestampOrigin;
+        ulong ticks = (ulong)(delta * (24_000_000.0 / Stopwatch.Frequency));
+        return ticks & ((1UL << 48) - 1);
     }
 
     public async Task SendTouchAsync(bool touching, ushort x, ushort y, CancellationToken ct = default)
@@ -228,7 +250,7 @@ public sealed class HidController : IAsyncDisposable
             _isLockedByController = false;
         }
         byte state = touching ? StateContact : StateRelease;
-        byte[] report = BuildTouchscreenReport(state, x, y, GetMonotonicNs48());
+        byte[] report = BuildTouchscreenReport(state, x, y, GetMonotonicMachTicks48());
         var msg = BuildUniversalSendXpc(report, MainTouchscreenServiceId);
 
         await SendChannelWithAutoHealAsync(isUniversal: true, msg, ct).ConfigureAwait(false);
@@ -953,7 +975,7 @@ public sealed class HidController : IAsyncDisposable
                 return false;
             }
 
-            byte[] report = BuildKeyboardReport39B(usages, GetMonotonicNs48());
+            byte[] report = BuildKeyboardReport39B(usages, GetMonotonicMachTicks48());
             try
             {
                 await _universalXpc.SendObjectAsync(BuildUniversalSendXpc(report, svcId.Value), expectReply: false, ct)
@@ -969,7 +991,7 @@ public sealed class HidController : IAsyncDisposable
                     return false;
                 }
 
-                byte[] retryReport = BuildKeyboardReport39B(usages, GetMonotonicNs48());
+                byte[] retryReport = BuildKeyboardReport39B(usages, GetMonotonicMachTicks48());
                 await _universalXpc.SendObjectAsync(BuildUniversalSendXpc(retryReport, reopenedId.Value), expectReply: false, ct)
                     .ConfigureAwait(false);
                 return true;
@@ -1210,12 +1232,29 @@ public sealed class HidController : IAsyncDisposable
         RemoteXpcClient old = _universalXpc;
         _keyboardServiceId = null;
         _consumerServiceId = null;
-        Stream freshStream = await _session.OpenServiceStreamAsync(UniversalHidRsdServiceName, ct).ConfigureAwait(false);
-        var fresh = new RemoteXpcClient(freshStream);
-        await fresh.DoHandshakeAsync(ct).ConfigureAwait(false);
-        fresh.StartBackgroundPump();
-        _universalXpc = fresh;
-        await old.DisposeAsync().ConfigureAwait(false);
+        Stream? freshStream = await _session.OpenServiceStreamAsync(UniversalHidRsdServiceName, ct).ConfigureAwait(false);
+        RemoteXpcClient? fresh = null;
+        try
+        {
+            fresh = new RemoteXpcClient(freshStream);
+            freshStream = null;
+            await fresh.DoHandshakeAsync(ct).ConfigureAwait(false);
+            fresh.StartBackgroundPump();
+            _universalXpc = fresh;
+            fresh = null;
+            await old.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (fresh is not null)
+            {
+                await fresh.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (freshStream is not null)
+            {
+                await freshStream.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     private async Task ReopenIndigoLockedAsync(CancellationToken ct)
@@ -1226,13 +1265,30 @@ public sealed class HidController : IAsyncDisposable
         }
 
         RemoteXpcClient old = _indigoXpc;
-        Stream freshStream = await _session.OpenServiceStreamAsync(IndigoRsdServiceName, ct).ConfigureAwait(false);
-        var fresh = new RemoteXpcClient(freshStream);
-        await fresh.DoHandshakeAsync(ct).ConfigureAwait(false);
-        fresh.StartBackgroundPump();
-        await Task.Delay(IndigoFreshOpenSettleMs, ct).ConfigureAwait(false);
-        _indigoXpc = fresh;
-        await old.DisposeAsync().ConfigureAwait(false);
+        Stream? freshStream = await _session.OpenServiceStreamAsync(IndigoRsdServiceName, ct).ConfigureAwait(false);
+        RemoteXpcClient? fresh = null;
+        try
+        {
+            fresh = new RemoteXpcClient(freshStream);
+            freshStream = null;
+            await fresh.DoHandshakeAsync(ct).ConfigureAwait(false);
+            fresh.StartBackgroundPump();
+            await Task.Delay(IndigoFreshOpenSettleMs, ct).ConfigureAwait(false);
+            _indigoXpc = fresh;
+            fresh = null;
+            await old.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (fresh is not null)
+            {
+                await fresh.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (freshStream is not null)
+            {
+                await freshStream.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     private Task SendIndigoButtonAsync(ulong page, ulong code, HidButtonState state, CancellationToken ct)

@@ -60,6 +60,24 @@ public sealed partial class MainWindow : Window
     private nint _prevWndProc;
     private WndProcDelegate? _wndProcDelegate;
 
+    private const int WmTrayIcon = 0x0401;
+    private const uint TrayCallbackLButtonUp = 0x0202;
+    private const uint TrayCallbackRButtonUp = 0x0205;
+    private const uint NimAdd = 0x00;
+    private const uint NimDelete = 0x02;
+    private const uint NifMessage = 0x01;
+    private const uint NifIcon = 0x02;
+    private const uint NifTip = 0x04;
+    private const uint TrayIconId = 1;
+    private const uint TrayMenuShow = 1001;
+    private const uint TrayMenuExit = 1002;
+    private const uint MfString = 0x0000;
+    private const uint TpmReturnCmd = 0x0100;
+    private const uint TpmNonotify = 0x0000;
+    private bool _exitRequested;
+    private bool _hideToTrayInProgress;
+    private bool _trayIconAdded;
+
     private const int GwlpWndProc = -4;
     private const uint WmQueryEndSession = 0x0011;
     private const uint WmEndSession = 0x0016;
@@ -83,11 +101,54 @@ public sealed partial class MainWindow : Window
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(nint hWnd);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TrayPoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct NotifyIconData
+    {
+        public uint cbSize;
+        public nint hWnd;
+        public uint uID;
+        public uint uFlags;
+        public uint uCallbackMessage;
+        public nint hIcon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string szTip;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool Shell_NotifyIcon(uint dwMessage, ref NotifyIconData pnid);
+
+    [DllImport("user32.dll")]
+    private static extern nint LoadIcon(nint hInstance, nint lpIconName);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out TrayPoint lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern nint CreatePopupMenu();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool AppendMenu(nint hMenu, uint uFlags, nuint uIDNewItem, string lpNewItem);
+
+    [DllImport("user32.dll")]
+    private static extern uint TrackPopupMenu(nint hMenu, uint uFlags, int x, int y, int nReserved, nint hwnd, nint prcRect);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyMenu(nint hMenu);
+
     public IphoneControllerService Controller { get; }
 
     public MainWindow()
     {
         InitializeComponent();
+        NotificationsListView.IsItemClickEnabled = true;
+        NotificationsListView.ItemClick += NotificationsListView_ItemClick;
 
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
@@ -1151,25 +1212,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void NotificationsListView_ItemClick(object sender, ItemClickEventArgs e)
+    {
+        _ = ShowFromTrayAsync();
+    }
+
     private void ShowFromWindowsNotification()
     {
         if (_closingStarted) return;
-        try
-        {
-            if (_hwnd != 0)
-            {
-                if (IsIconic(_hwnd)) ShowWindow(_hwnd, SwRestore);
-                SetForegroundWindow(_hwnd);
-            }
-            Activate();
-            if (RootNav.MenuItems.Count > 1)
-            {
-                RootNav.SelectedItem = RootNav.MenuItems[1];
-            }
-        }
-        catch
-        {
-        }
+        _ = ShowFromTrayAsync();
     }
 
     private void AutomationOption_Changed(object sender, RoutedEventArgs e)
@@ -1350,6 +1401,7 @@ public sealed partial class MainWindow : Window
             if (_hwnd != 0)
             {
                 Controller.AttachClipboardWindowHandle(_hwnd);
+                AddTrayIcon();
             }
         }
         catch
@@ -1362,6 +1414,7 @@ public sealed partial class MainWindow : Window
         try
         {
             Controller.DetachClipboardWindowHandle();
+            RemoveTrayIcon();
             if (_hwnd != 0 && _prevWndProc != 0)
             {
                 SetWindowLongPtr(_hwnd, GwlpWndProc, _prevWndProc);
@@ -1375,13 +1428,27 @@ public sealed partial class MainWindow : Window
 
     private nint WindowProcHook(nint hWnd, uint msg, nint wParam, nint lParam)
     {
+        if (msg == WmTrayIcon)
+        {
+            uint mouseMsg = (uint)(lParam & 0xFFFF);
+            if (mouseMsg == TrayCallbackLButtonUp)
+            {
+                _ = ShowFromTrayAsync();
+            }
+            else if (mouseMsg == TrayCallbackRButtonUp)
+            {
+                ShowTrayContextMenu();
+            }
+            return 0;
+        }
         if (msg == WmClipboardUpdate)
         {
             Controller.NotifyClipboardUpdatedFromWindowHook();
-            return 0;
+            return _prevWndProc != 0 ? CallWindowProc(_prevWndProc, hWnd, msg, wParam, lParam) : 0;
         }
         if (msg == WmQueryEndSession || (msg == WmEndSession && wParam != 0))
         {
+            _exitRequested = true;
             Controller.ShutdownSynchronouslyOnExit(2200);
         }
         return _prevWndProc != 0 ? CallWindowProc(_prevWndProc, hWnd, msg, wParam, lParam) : 0;
@@ -1389,42 +1456,144 @@ public sealed partial class MainWindow : Window
 
     private async void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (_allowImmediateClose)
+        if (_allowImmediateClose || _exitRequested)
         {
             return;
         }
 
-        // Cancel OS close first so WinUI 3 keeps the process alive while we
-        // execute the ordered Disconnect procedure (audio restore, stopmediastream, undim, PowerLock).
+        // Close button minimizes to tray: stop mirror, hide window, keep notifications alive.
         args.Cancel = true;
-        if (_closingStarted)
+        if (_hideToTrayInProgress)
         {
             return;
         }
 
-        _closingStarted = true;
-        SetTailscalePollActive(false);
-        CancelActiveTrackpadScroll(sendRelease: false);
-        RailDisconnectBtn.IsEnabled = false;
-        Controller.StateChanged -= RefreshUiFromController;
-        Controller.PreferencesChanged -= LoadTailscalePreferencesToUi;
-        Controller.NotificationActivationRequested -= ShowFromWindowsNotification;
-        Controller.EnvironmentChecked -= ApplyEnvironmentReport;
-        Controller.BannerNotification -= ShowBanner;
+        _ = HideToTrayAsync();
+        return;
+    }
 
+    private async Task HideToTrayAsync()
+    {
+        if (_hideToTrayInProgress)
+        {
+            return;
+        }
+        _hideToTrayInProgress = true;
         try
         {
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(3200));
-            await Task.WhenAny(
-                Task.Run(() => Controller.DisposeAsync().AsTask()),
-                Task.Delay(Timeout.Infinite, timeoutCts.Token));
+            await Controller.DisconnectAsync();
         }
         catch
         {
         }
+        if (_hwnd != 0)
+        {
+            ShowWindow(_hwnd, 0);
+        }
+        _hideToTrayInProgress = false;
+    }
 
+    public async Task ShowFromTrayAsync()
+    {
+        if (_closingStarted) return;
+        try
+        {
+            if (_hwnd != 0)
+            {
+                if (IsIconic(_hwnd)) ShowWindow(_hwnd, 9);
+                ShowWindow(_hwnd, 9);
+                SetForegroundWindow(_hwnd);
+            }
+            Activate();
+            if (RootNav.MenuItems.Count > 0)
+            {
+                RootNav.SelectedItem = RootNav.MenuItems[0];
+            }
+            await Controller.ResumeMirrorAsync();
+        }
+        catch
+        {
+        }
+    }
+
+    private void ShowTrayContextMenu()
+    {
+        try
+        {
+            nint menu = CreatePopupMenu();
+            AppendMenu(menu, MfString, TrayMenuShow, "Show");
+            AppendMenu(menu, MfString, TrayMenuExit, "Exit");
+            GetCursorPos(out TrayPoint pt);
+            if (_hwnd != 0)
+            {
+                SetForegroundWindow(_hwnd);
+            }
+            uint cmd = TrackPopupMenu(menu, TpmReturnCmd, pt.X, pt.Y, 0, _hwnd, nint.Zero);
+            DestroyMenu(menu);
+            if (cmd == TrayMenuShow)
+            {
+                _ = ShowFromTrayAsync();
+            }
+            else if (cmd == TrayMenuExit)
+            {
+                ExitFromTray();
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private void ExitFromTray()
+    {
+        _exitRequested = true;
+        RemoveTrayIcon();
         _allowImmediateClose = true;
         Close();
+    }
+
+    private void AddTrayIcon()
+    {
+        if (_trayIconAdded || _hwnd == 0) return;
+        try
+        {
+            var nid = new NotifyIconData
+            {
+                cbSize = (uint)Marshal.SizeOf<NotifyIconData>(),
+                hWnd = _hwnd,
+                uID = TrayIconId,
+                uFlags = NifMessage | NifIcon | NifTip,
+                uCallbackMessage = (uint)WmTrayIcon,
+                hIcon = LoadIcon(nint.Zero, new nint(32512)),
+                szTip = "iPhone Fluent"
+            };
+            if (Shell_NotifyIcon(NimAdd, ref nid))
+            {
+                _trayIconAdded = true;
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private void RemoveTrayIcon()
+    {
+        if (!_trayIconAdded) return;
+        try
+        {
+            var nid = new NotifyIconData
+            {
+                cbSize = (uint)Marshal.SizeOf<NotifyIconData>(),
+                hWnd = _hwnd,
+                uID = TrayIconId
+            };
+            Shell_NotifyIcon(NimDelete, ref nid);
+            _trayIconAdded = false;
+        }
+        catch
+        {
+        }
     }
 
     private void MainWindow_Closed(object sender, WindowEventArgs args)

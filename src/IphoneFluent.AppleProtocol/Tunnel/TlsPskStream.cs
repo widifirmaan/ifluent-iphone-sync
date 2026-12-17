@@ -30,6 +30,7 @@ public sealed class TlsPskStream : Stream
     private const byte HsFinished = 0x14;
 
     private const int MaxRecordPlaintext = 16384;
+    private const int MaxRecordPayload = MaxRecordPlaintext + 2048;
 
     private readonly Stream _inner;
     private readonly TlsPskCipherSuite _suite;
@@ -47,7 +48,7 @@ public sealed class TlsPskStream : Stream
     private readonly List<byte> _decryptedBuffer = new();
     private readonly byte[] _recordHeaderScratch = new byte[5];
     private int _decryptedReadPos;
-    private bool _disposed;
+    private int _disposeStarted;
 
     private TlsPskStream(
         Stream inner,
@@ -206,6 +207,8 @@ public sealed class TlsPskStream : Stream
         await stream.FlushAsync(ct).ConfigureAwait(false);
 
         // 7. Read server ChangeCipherSpec + Encrypted Server Finished
+        byte[] expectedServerVerify = Prf(
+            masterSecret, "server finished"u8, HashTranscript([.. transcript], suite), 12, suite);
         ulong serverSeq = 0;
         while (true)
         {
@@ -224,8 +227,13 @@ public sealed class TlsPskStream : Stream
             {
                 byte[] plain = DecryptRecord(serverWriteKey, serverWriteIv, serverMacKey, serverSeq, ContentHandshake, payload, suite);
                 serverSeq++;
-                if (plain.Length >= 4 && plain[0] == HsFinished)
+                if (plain.Length == 4 + expectedServerVerify.Length && plain[0] == HsFinished)
                 {
+                    if (!CryptographicOperations.FixedTimeEquals(
+                        plain.AsSpan(4, expectedServerVerify.Length), expectedServerVerify))
+                    {
+                        throw new IOException("TLS-PSK server Finished verification failed.");
+                    }
                     break;
                 }
             }
@@ -292,7 +300,15 @@ public sealed class TlsPskStream : Stream
                 }
 
                 byte ctType = _recordHeaderScratch[0];
+                if (_recordHeaderScratch[1] != 0x03 && _recordHeaderScratch[1] != 0x02)
+                {
+                    throw new IOException($"Invalid TLS-PSK record major version 0x{_recordHeaderScratch[1]:X2}.");
+                }
                 int len = BinaryPrimitives.ReadUInt16BigEndian(_recordHeaderScratch.AsSpan(3, 2));
+                if (len > MaxRecordPayload)
+                {
+                    throw new IOException($"TLS-PSK record length {len} exceeds maximum.");
+                }
                 byte[] payload = new byte[len];
                 await _inner.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
 
@@ -351,7 +367,15 @@ public sealed class TlsPskStream : Stream
     {
         byte[] header = new byte[5];
         await stream.ReadExactlyAsync(header, ct).ConfigureAwait(false);
+        if (header[1] != 0x03 && header[1] != 0x02)
+        {
+            throw new IOException($"Invalid TLS-PSK record major version 0x{header[1]:X2}.");
+        }
         int len = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(3, 2));
+        if (len > MaxRecordPayload)
+        {
+            throw new IOException($"TLS-PSK record length {len} exceeds maximum.");
+        }
         byte[] payload = new byte[len];
         if (len > 0)
         {
@@ -579,11 +603,8 @@ public sealed class TlsPskStream : Stream
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && !_disposed)
+        if (disposing && Interlocked.Exchange(ref _disposeStarted, 1) == 0)
         {
-            _disposed = true;
-            _writeLock.Dispose();
-            _readLock.Dispose();
             _inner.Dispose();
         }
         base.Dispose(disposing);
@@ -591,11 +612,8 @@ public sealed class TlsPskStream : Stream
 
     public override async ValueTask DisposeAsync()
     {
-        if (!_disposed)
+        if (Interlocked.Exchange(ref _disposeStarted, 1) == 0)
         {
-            _disposed = true;
-            _writeLock.Dispose();
-            _readLock.Dispose();
             await _inner.DisposeAsync().ConfigureAwait(false);
         }
         await base.DisposeAsync().ConfigureAwait(false);

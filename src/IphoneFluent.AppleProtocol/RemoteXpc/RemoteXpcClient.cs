@@ -24,12 +24,15 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
     private readonly Dictionary<uint, Queue<byte[]>> _streamQueues = new();
     private readonly Dictionary<uint, List<TaskCompletionSource>> _dataWaiters = new();
     private readonly List<TaskCompletionSource> _windowWaiters = new();
-    private readonly Dictionary<uint, List<byte>> _partialXpc = new();
+    private readonly Dictionary<uint, ByteQueue> _partialXpc = new();
+    private readonly Dictionary<uint, long> _streamQueueBytes = new();
     private readonly Dictionary<uint, long> _streamSendWindows = new();
     private readonly HashSet<uint> _finishedFileTransferStreams = new();
     private readonly Dictionary<long, TaskCompletionSource<bool>> _pingAckWaiters = new();
-    private readonly List<byte> _recvBuffer = new();
+    private readonly ByteQueue _recvBuffer = new();
     private readonly byte[] _readScratch = new byte[16384];
+    private const long MaxQueuedStreamBytes = 16L * 1024 * 1024;
+    private const int MaxRecvBufferBytes = 4 * 1024 * 1024;
 
     private long _connSendWindow = DefaultWindow;
     private long _peerInitialWindow = DefaultWindow;
@@ -42,6 +45,7 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
     private long _pingAcksSent;
     private long _windowUpdatesSent;
     private bool _disposed;
+    private int _disposeStarted;
 
     public RemoteXpcClient(Stream stream)
     {
@@ -358,10 +362,14 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
             }
             if (!_partialXpc.TryGetValue(channel, out var buf))
             {
-                buf = new List<byte>();
+                buf = new ByteQueue();
                 _partialXpc[channel] = buf;
             }
-            buf.AddRange(chunk);
+            buf.Append(chunk);
+            if (buf.Count > XpcMessage.MaxBodyBytes + XpcMessage.HeaderSize)
+            {
+                throw new IOException("Incoming XPC message exceeds size limit.");
+            }
         }
     }
 
@@ -372,9 +380,13 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
         {
             return false;
         }
-        if (XpcMessage.TryDecode(CollectionsMarshal.AsSpan(buf), out message, out int consumed))
+        if (XpcMessage.TryDecode(buf.Span, out message, out int consumed))
         {
-            buf.RemoveRange(0, consumed);
+            buf.Consume(consumed);
+            if (buf.Count == 0)
+            {
+                _partialXpc.Remove(channel);
+            }
             return true;
         }
         return false;
@@ -392,7 +404,9 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
             {
                 if (_streamQueues.TryGetValue(streamId, out var q) && q.Count > 0)
                 {
-                    return q.Dequeue();
+                    byte[] queued = q.Dequeue();
+                    DecrementQueueBytesLocked(streamId, queued.Length);
+                    return queued;
                 }
 
                 ThrowIfFaultedLocked();
@@ -435,7 +449,9 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
                 {
                     if (_streamQueues.TryGetValue(streamId, out var q) && q.Count > 0)
                     {
-                        return q.Dequeue();
+                        byte[] queued = q.Dequeue();
+                        DecrementQueueBytesLocked(streamId, queued.Length);
+                        return queued;
                     }
                     ThrowIfFaultedLocked();
                 }
@@ -594,9 +610,9 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
         {
             while (true)
             {
-                if (Http2Codec.TryParseFrame(CollectionsMarshal.AsSpan(_recvBuffer), out var frame, out int consumed))
+                if (Http2Codec.TryParseFrame(_recvBuffer.Span, out var frame, out int consumed))
                 {
-                    _recvBuffer.RemoveRange(0, consumed);
+                    _recvBuffer.Consume(consumed);
                     await HandleInboundFrameAsync(frame!, ct).ConfigureAwait(false);
                     return;
                 }
@@ -606,7 +622,11 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
                 {
                     throw new EndOfStreamException("RemoteXPC HTTP/2 transport closed by iPhone.");
                 }
-                _recvBuffer.AddRange(_readScratch.AsSpan(0, n));
+                _recvBuffer.Append(_readScratch.AsSpan(0, n));
+                if (_recvBuffer.Count > MaxRecvBufferBytes)
+                {
+                    throw new IOException("RemoteXPC receive buffer exceeded size limit.");
+                }
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -692,6 +712,7 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
                 throw new IOException($"RemoteXPC HTTP/2 GOAWAY (error={ga.ErrorCode}): {ga.DebugData}");
 
             case Http2Frame.DataFrame df:
+                bool queueOverflow = false;
                 lock (_stateLock)
                 {
                     if (!_streamQueues.TryGetValue(df.StreamId, out var q))
@@ -699,11 +720,24 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
                         q = new Queue<byte[]>();
                         _streamQueues[df.StreamId] = q;
                     }
-                    q.Enqueue(df.Payload);
-                    if (_dataWaiters.TryGetValue(df.StreamId, out var waiters))
+                    long queuedBytes = _streamQueueBytes.GetValueOrDefault(df.StreamId) + df.Payload.Length;
+                    if (queuedBytes > MaxQueuedStreamBytes)
                     {
-                        WakeWaitersLocked(waiters);
+                        queueOverflow = true;
                     }
+                    else
+                    {
+                        _streamQueueBytes[df.StreamId] = queuedBytes;
+                        q.Enqueue(df.Payload);
+                        if (_dataWaiters.TryGetValue(df.StreamId, out var waiters))
+                        {
+                            WakeWaitersLocked(waiters);
+                        }
+                    }
+                }
+                if (queueOverflow)
+                {
+                    throw new IOException("RemoteXPC stream queue exceeded size limit.");
                 }
                 if (df.Payload.Length > 0)
                 {
@@ -746,6 +780,73 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
         finally
         {
             _writeLock.Release();
+        }
+    }
+
+    private void DecrementQueueBytesLocked(uint streamId, int length)
+    {
+        long remaining = _streamQueueBytes.GetValueOrDefault(streamId) - length;
+        if (remaining > 0)
+        {
+            _streamQueueBytes[streamId] = remaining;
+        }
+        else
+        {
+            _streamQueueBytes.Remove(streamId);
+        }
+    }
+
+    private sealed class ByteQueue
+    {
+        private byte[] _buf = [];
+        private int _start;
+        private int _end;
+
+        public int Count => _end - _start;
+        public ReadOnlySpan<byte> Span => _buf.AsSpan(_start, _end - _start);
+
+        public void Append(ReadOnlySpan<byte> chunk)
+        {
+            if (chunk.IsEmpty)
+            {
+                return;
+            }
+            if (_start > 0 && _end + chunk.Length > _buf.Length)
+            {
+                int count = _end - _start;
+                Buffer.BlockCopy(_buf, _start, _buf, 0, count);
+                _start = 0;
+                _end = count;
+            }
+            if (_end + chunk.Length > _buf.Length)
+            {
+                int required = _end + chunk.Length;
+                int newCapacity = Math.Max(required, _buf.Length == 0 ? 4096 : _buf.Length * 2);
+                byte[] next = new byte[newCapacity];
+                Buffer.BlockCopy(_buf, _start, next, 0, _end - _start);
+                _end -= _start;
+                _start = 0;
+                _buf = next;
+            }
+            chunk.CopyTo(_buf.AsSpan(_end));
+            _end += chunk.Length;
+        }
+
+        public void Consume(int count)
+        {
+            _start += count;
+            if (_start >= _end)
+            {
+                _start = 0;
+                _end = 0;
+            }
+            else if (_start > 65536 && _start * 2 >= _end)
+            {
+                int remaining = _end - _start;
+                Buffer.BlockCopy(_buf, _start, _buf, 0, remaining);
+                _end = remaining;
+                _start = 0;
+            }
         }
     }
 
@@ -817,41 +918,40 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
 
     public void Dispose()
     {
-        if (!_disposed)
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
         {
-            _disposed = true;
-            _disposeCts.Cancel();
-            MarkFaulted(new ObjectDisposedException(nameof(RemoteXpcClient)));
-            _stream.Dispose();
-            if (_pumpTask is { IsCompleted: true })
-            {
-                _writeLock.Dispose();
-                _readLock.Dispose();
-                _disposeCts.Dispose();
-            }
+            return;
+        }
+        _disposed = true;
+        _disposeCts.Cancel();
+        MarkFaulted(new ObjectDisposedException(nameof(RemoteXpcClient)));
+        _stream.Dispose();
+        // Locks are not disposed: background pump/readers may still hold them briefly.
+        if (_pumpTask is { IsCompleted: true })
+        {
+            try { _disposeCts.Dispose(); } catch { }
         }
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (!_disposed)
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
         {
-            _disposed = true;
-            _disposeCts.Cancel();
-            MarkFaulted(new ObjectDisposedException(nameof(RemoteXpcClient)));
-            await _stream.DisposeAsync().ConfigureAwait(false);
-            bool pumpDone = _pumpTask is null;
-            if (_pumpTask is not null)
-            {
-                await Task.WhenAny(_pumpTask, Task.Delay(350)).ConfigureAwait(false);
-                pumpDone = _pumpTask.IsCompleted;
-            }
-            if (pumpDone)
-            {
-                _writeLock.Dispose();
-                _readLock.Dispose();
-                _disposeCts.Dispose();
-            }
+            return;
+        }
+        _disposed = true;
+        _disposeCts.Cancel();
+        MarkFaulted(new ObjectDisposedException(nameof(RemoteXpcClient)));
+        await _stream.DisposeAsync().ConfigureAwait(false);
+        bool pumpDone = _pumpTask is null;
+        if (_pumpTask is not null)
+        {
+            await Task.WhenAny(_pumpTask, Task.Delay(350)).ConfigureAwait(false);
+            pumpDone = _pumpTask.IsCompleted;
+        }
+        if (pumpDone)
+        {
+            try { _disposeCts.Dispose(); } catch { }
         }
     }
 }

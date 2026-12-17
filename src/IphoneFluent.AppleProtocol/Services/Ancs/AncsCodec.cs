@@ -235,6 +235,7 @@ public static class AncsCodec
 /// </summary>
 public sealed class AncsDataSourceAssembler
 {
+    private const int MaxBufferBytes = 64 * 1024;
     private readonly object _sync = new();
     private readonly List<byte> _buf = new(1024);
     private readonly Queue<(uint Uid, int AttrCount)> _pendingNotifRequests = new();
@@ -271,6 +272,12 @@ public sealed class AncsDataSourceAssembler
         lock (_sync)
         {
             _buf.AddRange(chunk);
+            if (_buf.Count > MaxBufferBytes)
+            {
+                // Malformed or oversized stream: drop buffered bytes to keep memory bounded.
+                _buf.Clear();
+                return Array.Empty<object>();
+            }
             var completed = new List<object>();
 
             while (true)
@@ -327,7 +334,7 @@ public sealed class AncsDataSourceAssembler
             return false;
         }
 
-        Span<byte> span = _buf.ToArray();
+        ReadOnlySpan<byte> span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_buf);
         uint uid = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(1, 4));
         int expectedAttrs = PeekExpectedAttrCount(uid);
         int offset = 5;
@@ -415,18 +422,19 @@ public sealed class AncsDataSourceAssembler
         result = null;
         consumed = 0;
 
-        byte[] span = [.. _buf];
+        ReadOnlySpan<byte> span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_buf);
         if (span.Length < 2)
         {
             return false;
         }
-        int nulIdx = Array.IndexOf(span, (byte)0, 1);
-        if (nulIdx < 0)
+        int nulOffset = span[1..].IndexOf((byte)0);
+        if (nulOffset < 0)
         {
             return false;
         }
+        int nulIdx = nulOffset + 1;
 
-        string appId = Encoding.UTF8.GetString(span, 1, nulIdx - 1);
+        string appId = Encoding.UTF8.GetString(span.Slice(1, nulIdx - 1));
         int attrCount = _pendingAppAttrCounts.Count > 0 ? _pendingAppAttrCounts.Peek() : 1;
         int offset = nulIdx + 1;
         string displayName = string.Empty;
@@ -439,7 +447,7 @@ public sealed class AncsDataSourceAssembler
             }
 
             byte attrId = span[offset];
-            ushort len = BinaryPrimitives.ReadUInt16LittleEndian(span.AsSpan(offset + 1, 2));
+            ushort len = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset + 1, 2));
             offset += 3;
 
             if (offset + len > span.Length)
@@ -449,7 +457,7 @@ public sealed class AncsDataSourceAssembler
 
             if (attrId == 0 && len > 0)
             {
-                displayName = Encoding.UTF8.GetString(span, offset, len);
+                displayName = Encoding.UTF8.GetString(span.Slice(offset, len));
             }
             offset += len;
         }
