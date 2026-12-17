@@ -556,12 +556,12 @@ public sealed partial class MainWindow : Window
         RailDisconnectBtn.IsEnabled = connected || busy || phase == ConnectionPhase.WaitingForUsbUnplug;
 
         // Bottom icon bar state
-        bool iconEnabled = connected && !Controller.IsUnlocking;
+        bool iconEnabled = connected && !Controller.IsUnlocking && !Controller.IsIphoneLocked;
         BtnRotateToggle.IsEnabled = iconEnabled;
         BtnMuteToggle.IsEnabled = iconEnabled;
         BtnHomeBar.IsEnabled = iconEnabled;
         BtnScreenshot.IsEnabled = iconEnabled && !Controller.IsScreenshotInProgress;
-        BtnLockToggle.IsEnabled = iconEnabled;
+        BtnLockToggle.IsEnabled = connected && !Controller.IsUnlocking;
         MuteIcon.Glyph = Controller.IsIphoneSilent ? "\uE74F" : "\uE767";
         ToolTipService.SetToolTip(BtnMuteToggle, Controller.IsIphoneSilent ? "Unmute iPhone" : "Mute iPhone");
         LockIcon.Glyph = Controller.IsIphoneLocked ? "\uE785" : "\uE72E";

@@ -276,7 +276,7 @@ public sealed class HidController : IAsyncDisposable
         }
         else
         {
-            if (!_touchHasMoved && _touchDownStopwatchTicks != 0)
+            if (_touchDownStopwatchTicks != 0)
             {
                 long elapsedMs = (long)((Stopwatch.GetTimestamp() - _touchDownStopwatchTicks) * 1000.0 / Stopwatch.Frequency);
                 if (elapsedMs >= 0 && elapsedMs < 300)
