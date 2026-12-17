@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.IO;
 using IphoneFluent.App.Dialogs;
 using IphoneFluent.App.Services;
 using IphoneFluent.AppleProtocol;
@@ -131,6 +132,13 @@ public sealed partial class MainWindow : Window
     [DllImport("user32.dll")]
     private static extern nint LoadIcon(nint hInstance, nint lpIconName);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint LoadImage(nint hInst, string lpszName, uint uType, int cxDesired, int cyDesired, uint fuLoad);
+
+    private const uint ImageIcon = 1;
+    private const uint LrLoadFromFile = 0x00000010;
+    private const uint LrDefaultSize = 0x00000040;
+
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out TrayPoint lpPoint);
 
@@ -197,6 +205,7 @@ public sealed partial class MainWindow : Window
         };
         RootNav.Loaded += (_, _) =>
         {
+            try { AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "app.ico")); } catch { }
             AnchorWindowRightFullHeight();
             AttachSwapChainIfReady();
             LoadTailscalePreferencesToUi();
@@ -1616,7 +1625,7 @@ public sealed partial class MainWindow : Window
                 uID = TrayIconId,
                 uFlags = NifMessage | NifIcon | NifTip,
                 uCallbackMessage = (uint)WmTrayIcon,
-                hIcon = LoadIcon(nint.Zero, new nint(32512)),
+                hIcon = LoadImage(nint.Zero, Path.Combine(AppContext.BaseDirectory, "app.ico"), ImageIcon, 16, 16, LrLoadFromFile),
                 szTip = "iPhone Fluent"
             };
             if (Shell_NotifyIcon(NimAdd, ref nid))

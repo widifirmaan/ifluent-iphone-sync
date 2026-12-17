@@ -233,6 +233,8 @@ public sealed class HidController : IAsyncDisposable
         [0x02, (byte)(usage & 0xFF), (byte)(usage >> 8)];
 
     private static readonly long TimestampOrigin = Stopwatch.GetTimestamp();
+    private static long _lastTouchDownStopwatchTicks;
+    private static ulong _lastTouchDownMachTicks;
 
     // HID report timestamps must use the phone's Mach absolute timebase (24 MHz ticks).
     // A wrong unit makes iOS scale every press duration: a normal tap becomes a long press.
@@ -250,7 +252,26 @@ public sealed class HidController : IAsyncDisposable
             _isLockedByController = false;
         }
         byte state = touching ? StateContact : StateRelease;
-        byte[] report = BuildTouchscreenReport(state, x, y, GetMonotonicMachTicks48());
+        ulong ts;
+        if (touching)
+        {
+            _lastTouchDownStopwatchTicks = Stopwatch.GetTimestamp();
+            _lastTouchDownMachTicks = GetMonotonicMachTicks48();
+            ts = _lastTouchDownMachTicks;
+        }
+        else
+        {
+            long elapsedMs = (long)((Stopwatch.GetTimestamp() - _lastTouchDownStopwatchTicks) * 1000.0 / Stopwatch.Frequency);
+            if (elapsedMs >= 0 && elapsedMs < 300)
+            {
+                ts = _lastTouchDownMachTicks + 960000UL;
+            }
+            else
+            {
+                ts = GetMonotonicMachTicks48();
+            }
+        }
+        byte[] report = BuildTouchscreenReport(state, x, y, ts);
         var msg = BuildUniversalSendXpc(report, MainTouchscreenServiceId);
 
         await SendChannelWithAutoHealAsync(isUniversal: true, msg, ct).ConfigureAwait(false);
