@@ -233,8 +233,9 @@ public sealed class HidController : IAsyncDisposable
         [0x02, (byte)(usage & 0xFF), (byte)(usage >> 8)];
 
     private static readonly long TimestampOrigin = Stopwatch.GetTimestamp();
-    private long _lastTouchDownStopwatchTicks;
-    private ulong _lastTouchDownMachTicks;
+    private long _touchDownStopwatchTicks;
+    private ulong _touchDownMachTicks;
+    private bool _touchHasMoved;
 
     // HID report timestamps must use the phone's Mach absolute timebase (24 MHz ticks).
     // A wrong unit makes iOS scale every press duration: a normal tap becomes a long press.
@@ -245,7 +246,7 @@ public sealed class HidController : IAsyncDisposable
         return ticks & ((1UL << 48) - 1);
     }
 
-    public async Task SendTouchAsync(bool touching, ushort x, ushort y, CancellationToken ct = default)
+    public async Task SendTouchAsync(bool touching, ushort x, ushort y, CancellationToken ct = default, bool isMove = false)
     {
         if (touching)
         {
@@ -255,21 +256,44 @@ public sealed class HidController : IAsyncDisposable
         ulong ts;
         if (touching)
         {
-            _lastTouchDownStopwatchTicks = Stopwatch.GetTimestamp();
-            _lastTouchDownMachTicks = GetMonotonicMachTicks48();
-            ts = _lastTouchDownMachTicks;
+            ulong nowMach = GetMonotonicMachTicks48();
+            if (!isMove)
+            {
+                _touchDownStopwatchTicks = Stopwatch.GetTimestamp();
+                _touchDownMachTicks = nowMach;
+                _touchHasMoved = false;
+            }
+            else
+            {
+                if (_touchDownStopwatchTicks == 0)
+                {
+                    _touchDownStopwatchTicks = Stopwatch.GetTimestamp();
+                    _touchDownMachTicks = nowMach;
+                }
+                _touchHasMoved = true;
+            }
+            ts = nowMach;
         }
         else
         {
-            long elapsedMs = (long)((Stopwatch.GetTimestamp() - _lastTouchDownStopwatchTicks) * 1000.0 / Stopwatch.Frequency);
-            if (elapsedMs >= 0 && elapsedMs < 300)
+            if (!_touchHasMoved && _touchDownStopwatchTicks != 0)
             {
-                ts = _lastTouchDownMachTicks + 960000UL;
+                long elapsedMs = (long)((Stopwatch.GetTimestamp() - _touchDownStopwatchTicks) * 1000.0 / Stopwatch.Frequency);
+                if (elapsedMs >= 0 && elapsedMs < 300)
+                {
+                    ts = _touchDownMachTicks + 960000UL;
+                }
+                else
+                {
+                    ts = GetMonotonicMachTicks48();
+                }
             }
             else
             {
                 ts = GetMonotonicMachTicks48();
             }
+            _touchDownStopwatchTicks = 0;
+            _touchHasMoved = false;
         }
         byte[] report = BuildTouchscreenReport(state, x, y, ts);
         var msg = BuildUniversalSendXpc(report, MainTouchscreenServiceId);
@@ -285,7 +309,7 @@ public sealed class HidController : IAsyncDisposable
             double t = (double)i / steps;
             ushort x = (ushort)Math.Round(x1 + (x2 - x1) * t);
             ushort y = (ushort)Math.Round(y1 + (y2 - y1) * t);
-            await SendTouchAsync(true, x, y, ct).ConfigureAwait(false);
+            await SendTouchAsync(true, x, y, ct, isMove: true).ConfigureAwait(false);
             if (stepDelayMs > 0) await Task.Delay(stepDelayMs, ct).ConfigureAwait(false);
         }
         if (pauseBeforeReleaseMs > 0)
@@ -297,7 +321,7 @@ public sealed class HidController : IAsyncDisposable
             for (int b = 0; b < brakeSamples; b++)
             {
                 await Task.Delay(brakeIntervalMs, ct).ConfigureAwait(false);
-                await SendTouchAsync(true, x2, y2, ct).ConfigureAwait(false);
+                await SendTouchAsync(true, x2, y2, ct, isMove: true).ConfigureAwait(false);
             }
         }
         await SendTouchAsync(false, x2, y2, ct).ConfigureAwait(false);

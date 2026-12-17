@@ -949,7 +949,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
             }
             _lastTouchX = ix;
             _lastTouchY = iy;
-            return hid.SendTouchAsync(touching, ix, iy, _lifetimeCts.Token);
+            return hid.SendTouchAsync(touching, ix, iy, _lifetimeCts.Token, isMove);
         });
     }
 
@@ -1011,32 +1011,32 @@ public sealed class IphoneControllerService : IAsyncDisposable
             switch (cmd.Kind)
             {
                 case ScrollActionKind.BeginAndMove:
-                    await hid.SendTouchAsync(true, pFrom.X, pFrom.Y, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pFrom.X, pFrom.Y, ct, isMove: true).ConfigureAwait(false);
                     await Task.Delay(8, ct).ConfigureAwait(false);
-                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct, isMove: true).ConfigureAwait(false);
                     break;
 
                 case ScrollActionKind.Move:
-                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct, isMove: true).ConfigureAwait(false);
                     break;
 
                 case ScrollActionKind.ResetRunwayAndMove:
-                    await hid.SendTouchAsync(true, pFrom.X, pFrom.Y, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pFrom.X, pFrom.Y, ct, isMove: true).ConfigureAwait(false);
                     await Task.Delay(18, ct).ConfigureAwait(false);
-                    await hid.SendTouchAsync(true, pFrom.X, pFrom.Y, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pFrom.X, pFrom.Y, ct, isMove: true).ConfigureAwait(false);
                     await Task.Delay(16, ct).ConfigureAwait(false);
                     await hid.SendTouchAsync(false, pFrom.X, pFrom.Y, ct).ConfigureAwait(false);
                     await Task.Delay(14, ct).ConfigureAwait(false);
                     var pAnchor = HidController.MapNormalizedToIos(cmd.AnchorX, TrackpadScrollPlanner.RunwayAnchorY, _currentRotationDegrees);
-                    await hid.SendTouchAsync(true, pAnchor.X, pAnchor.Y, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pAnchor.X, pAnchor.Y, ct, isMove: true).ConfigureAwait(false);
                     await Task.Delay(8, ct).ConfigureAwait(false);
-                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct, isMove: true).ConfigureAwait(false);
                     break;
 
                 case ScrollActionKind.BrakeAndRelease:
-                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct, isMove: true).ConfigureAwait(false);
                     await Task.Delay(18, ct).ConfigureAwait(false);
-                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct).ConfigureAwait(false);
+                    await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct, isMove: true).ConfigureAwait(false);
                     await Task.Delay(18, ct).ConfigureAwait(false);
                     await hid.SendTouchAsync(false, pTo.X, pTo.Y, ct).ConfigureAwait(false);
                     break;

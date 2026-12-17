@@ -198,7 +198,7 @@ public sealed partial class MainWindow : Window
                 _pointerDown = false;
                 CancelActiveTrackpadScroll(sendRelease: false);
                 try { TouchOverlay.ReleasePointerCaptures(); } catch { }
-                _ = Controller.ReleaseAllInputAsync(releaseTouch: hadPointer || Controller.IsConnected);
+                _ = Controller.ReleaseAllInputAsync(releaseTouch: hadPointer);
             }
         };
         RootNav.Loaded += (_, _) =>
@@ -919,19 +919,6 @@ public sealed partial class MainWindow : Window
         }
 
         e.Handled = true;
-        if (e.Pointer.PointerDeviceType == PointerDeviceType.Touch)
-        {
-            if (TryMapPointerToNormalized(pt, out double tnx, out double tny))
-            {
-                _ = Task.Run(async () =>
-                {
-                    await Controller.SendTouchNormalizedAsync(true, tnx, tny);
-                    await Task.Delay(40);
-                    await Controller.SendTouchNormalizedAsync(false, tnx, tny);
-                });
-            }
-            return;
-        }
         _pointerDown = true;
         var pos = pt.Position;
         _pressPixelX = pos.X;
