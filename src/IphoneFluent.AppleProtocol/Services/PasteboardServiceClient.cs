@@ -697,12 +697,21 @@ public static partial class PasteboardUtis
                 depth++;
                 if (skipDepth is null && i + 1 < rtf.Length && rtf[i + 1] == '\\')
                 {
-                    int j = i + 2;
-                    while (j < rtf.Length && char.IsAsciiLetter(rtf[j])) j++;
-                    string w = rtf[(i + 2)..j];
-                    if (w is "fonttbl" or "stylesheet" or "info" or "pict" or "object" or "header" or "footer" or "themedata")
+                    if (i + 2 < rtf.Length && rtf[i + 2] == '*')
                     {
                         skipDepth = depth;
+                    }
+                    else
+                    {
+                        int j = i + 2;
+                        while (j < rtf.Length && char.IsAsciiLetter(rtf[j])) j++;
+                        string w = rtf[(i + 2)..j];
+                        if (w is "fonttbl" or "colortbl" or "listtable" or "listoverridetable" or "revtbl" or
+                            "rsidtbl" or "xmlnstbl" or "latentstyles" or "datastore" or "pn" or
+                            "stylesheet" or "info" or "pict" or "object" or "header" or "footer" or "themedata")
+                        {
+                            skipDepth = depth;
+                        }
                     }
                 }
                 i++;
@@ -720,7 +729,7 @@ public static partial class PasteboardUtis
                 {
                     if (skipDepth is null && byte.TryParse(rtf.AsSpan(i + 2, 2), System.Globalization.NumberStyles.HexNumber, null, out byte hexByte))
                     {
-                        sb.Append((char)hexByte);
+                        sb.Append(DecodeCp1252Byte(hexByte));
                     }
                     i += 4;
                 }
@@ -777,6 +786,17 @@ public static partial class PasteboardUtis
         }
         return sb.ToString();
     }
+
+    private static readonly char[] Cp1252HighRange =
+    [
+        '\u20AC', '\u0081', '\u201A', '\u0192', '\u201E', '\u2026', '\u2020', '\u2021',
+        '\u02C6', '\u2030', '\u0160', '\u2039', '\u0152', '\u008D', '\u017D', '\u008F',
+        '\u0090', '\u2018', '\u2019', '\u201C', '\u201D', '\u2022', '\u2013', '\u2014',
+        '\u02DC', '\u2122', '\u0161', '\u203A', '\u0153', '\u009D', '\u017E', '\u0178'
+    ];
+
+    private static char DecodeCp1252Byte(byte b) =>
+        b is >= 0x80 and <= 0x9F ? Cp1252HighRange[b - 0x80] : (char)b;
 
     [GeneratedRegex(@"<(script|style)[^>]*>[\s\S]*?</\1>|<!--[\s\S]*?-->", RegexOptions.IgnoreCase)]
     private static partial Regex ScriptStyleRegex();

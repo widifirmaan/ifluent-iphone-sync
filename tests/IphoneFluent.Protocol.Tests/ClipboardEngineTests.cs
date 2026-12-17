@@ -193,6 +193,10 @@ public sealed class ClipboardEngineTests : IDisposable
 
         byte[] rtfUnicode = Encoding.UTF8.GetBytes(@"{\rtf1\ansi\u233?clair}");
         Assert.Equal("éclair", PasteboardUtis.TryRichBytesToPlainText(PasteboardUtis.Rtf, rtfUnicode));
+
+        byte[] rtfColorsAndQuotes = Encoding.UTF8.GetBytes(
+            @"{\rtf1\ansi{\colortbl;\red255\green0\blue0;}{\*\generator TestEngine;}{\listtable\list\listid1}\'93Halo\'94 & \'92Ok}");
+        Assert.Equal("“Halo” & ’Ok", PasteboardUtis.TryRichBytesToPlainText(PasteboardUtis.Rtf, rtfColorsAndQuotes));
     }
 
     [Fact]
@@ -342,6 +346,37 @@ public sealed class ClipboardEngineTests : IDisposable
         Assert.Equal(1, countWhenEventFired);
         Assert.Equal(512 * 1024, eventPayloadLen);
         Assert.Empty(engine.History[0].RawPayload);
+    }
+
+    [Fact]
+    public async Task ClipboardSyncEngine_UnresolvedPromisedSnapshotDoesNotAdvanceChangeCount_AndCancelledPushExitsCleanly()
+    {
+        var bridge = new WindowsClipboardBridge(_ => Task.CompletedTask);
+        var inbox = new ClipboardInboxWriter(_tempDir);
+        await using var engine = new ClipboardSyncEngine(bridge, inbox);
+
+        // Promised PDF snapshot when unresolved (not attached) must NOT mark ChangeCount 77 as seen.
+        var promisedPdf = new PasteboardSnapshot(
+            "general",
+            77,
+            [
+                new PasteboardItem(
+                    0,
+                    [PasteboardUtis.Pdf],
+                    [new PasteboardEntry(PasteboardUtis.Pdf, new PasteboardPayload.Promised(4096))])
+            ]);
+        await engine.ProcessIncomingIphoneSnapshotAsync(promisedPdf, CancellationToken.None);
+        Assert.Null(engine.LastSeenChangeCount);
+
+        // Empty snapshot is a handled no-op and must advance ChangeCount so it is not re-pulled forever.
+        var emptySnap = new PasteboardSnapshot("general", 79, []);
+        await engine.ProcessIncomingIphoneSnapshotAsync(emptySnap, CancellationToken.None);
+        Assert.Equal(79L, engine.LastSeenChangeCount);
+
+        // Exercise PushCurrentPcClipboardToIphoneAsync cancellation path cleanly when detached.
+        using var cancelledCts = new CancellationTokenSource();
+        cancelledCts.Cancel();
+        await engine.PushCurrentPcClipboardToIphoneAsync(cancelledCts.Token);
     }
 
     private static async Task<(long? ChangeCount, List<string>? Types, string? Suggested, string? Filename, string? UrlName)> CaptureLoopbackSetAsync(
@@ -719,6 +754,12 @@ public sealed class ClipboardEngineTests : IDisposable
             Assert.Equal(1, Interlocked.Read(ref receivedRecoveredChange));
             Assert.Empty(warnings); // Silent self-heal on 1st RST without noisy warning!
             Assert.Equal(55756, session.Rsd.GetRequiredService(PasteboardServiceClient.RsdServiceName).Port);
+
+            // Pulled iPhone item hash is remembered so Ctrl+V never re-uploads it back to iPhone.
+            string recoveredHash = LoopGuard.ComputePayloadHash(Encoding.UTF8.GetBytes("Recovered After Reset"), "text");
+            Assert.Equal(recoveredHash, engine.LastSyncedFromIphoneHash);
+            Assert.True(engine.ShouldSkipDuplicatePush(recoveredHash));
+            Assert.False(engine.ShouldSkipDuplicatePush(LoopGuard.ComputePayloadHash("unrelated local text"u8, "text")));
         }
         finally
         {

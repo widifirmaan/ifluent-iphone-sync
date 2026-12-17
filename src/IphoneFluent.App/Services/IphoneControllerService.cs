@@ -1040,13 +1040,14 @@ public sealed class IphoneControllerService : IAsyncDisposable
             Interlocked.Increment(ref _pendingSyntheticPasteUps);
             _ = Task.Run(async () =>
             {
+                using var pasteTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+                pasteTimeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
                 try
                 {
-                    await _clipboardEngine.PushCurrentPcClipboardToIphoneAsync()
-                        .WaitAsync(TimeSpan.FromSeconds(5), _lifetimeCts.Token)
+                    await _clipboardEngine.PushCurrentPcClipboardToIphoneAsync(pasteTimeoutCts.Token)
                         .ConfigureAwait(false);
                 }
-                catch (TimeoutException)
+                catch (OperationCanceledException) when (!_lifetimeCts.IsCancellationRequested)
                 {
                     RaiseLog("[Clipboard] Auto-paste skipped: upload still in progress after 5s. Press Ctrl+V once upload finishes.");
                     return;

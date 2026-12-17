@@ -758,18 +758,44 @@ public sealed class WindowsClipboardBridge
     private static string? ReadGlobalUnicodeString(nint hMem)
     {
         if (hMem == nint.Zero) return null;
+        nuint sz = GlobalSize(hMem);
+        if (sz < 2 || sz > ClipboardInboxWriter.MaxFileSizeBytes) return null;
         nint ptr = GlobalLock(hMem);
         if (ptr == nint.Zero) return null;
-        try { return Marshal.PtrToStringUni(ptr); }
+        try
+        {
+            int byteLen = (int)(sz & ~(nuint)1);
+            byte[] buf = new byte[byteLen];
+            Marshal.Copy(ptr, buf, 0, byteLen);
+            int nullAt = -1;
+            for (int i = 0; i + 1 < byteLen; i += 2)
+            {
+                if (buf[i] == 0 && buf[i + 1] == 0)
+                {
+                    nullAt = i;
+                    break;
+                }
+            }
+            return Encoding.Unicode.GetString(buf, 0, nullAt >= 0 ? nullAt : byteLen);
+        }
         finally { GlobalUnlock(hMem); }
     }
 
     private static string? ReadGlobalAnsiString(nint hMem)
     {
         if (hMem == nint.Zero) return null;
+        nuint sz = GlobalSize(hMem);
+        if (sz == 0 || sz > ClipboardInboxWriter.MaxFileSizeBytes) return null;
         nint ptr = GlobalLock(hMem);
         if (ptr == nint.Zero) return null;
-        try { return Marshal.PtrToStringAnsi(ptr); }
+        try
+        {
+            int byteLen = (int)sz;
+            byte[] buf = new byte[byteLen];
+            Marshal.Copy(ptr, buf, 0, byteLen);
+            int nullAt = Array.IndexOf(buf, (byte)0);
+            return Encoding.Latin1.GetString(buf, 0, nullAt >= 0 ? nullAt : byteLen);
+        }
         finally { GlobalUnlock(hMem); }
     }
 
