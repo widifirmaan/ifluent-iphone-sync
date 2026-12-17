@@ -45,6 +45,10 @@ public sealed partial class MainWindow : Window
     private int _reanchorVerifyBudget;
     private bool _swapChainAttached;
     private bool _pointerDown;
+    private bool _touchMoved;
+    private double _pressPixelX;
+    private double _pressPixelY;
+    private CancellationTokenSource? _tapAutoReleaseCts;
     private string? _pendingBannerActionUrl;
     private bool _currentAlertIsConnectionNotice;
     private bool _closingStarted;
@@ -922,7 +926,33 @@ public sealed partial class MainWindow : Window
             return;
         }
         _pointerDown = true;
+        _touchMoved = false;
+        var pos = pt.Position;
+        _pressPixelX = pos.X;
+        _pressPixelY = pos.Y;
         TouchOverlay.CapturePointer(e.Pointer);
+        _tapAutoReleaseCts = new CancellationTokenSource();
+        var autoCts = _tapAutoReleaseCts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(60, autoCts.Token);
+                if (autoCts.IsCancellationRequested) return;
+                if (_pointerDown && !_touchMoved)
+                {
+                    if (TryMapPointerToNormalized(pt, out double ax, out double ay))
+                    {
+                        await Controller.SendTouchNormalizedAsync(false, ax, ay);
+                    }
+                    _pointerDown = false;
+                    try { TouchOverlay.ReleasePointerCapture(e.Pointer); } catch { }
+                }
+            }
+            catch (TaskCanceledException)
+            {
+            }
+        });
         if (TryMapPointerToNormalized(pt, out double nx, out double ny))
         {
             _ = Controller.SendTouchNormalizedAsync(true, nx, ny);
@@ -944,6 +974,14 @@ public sealed partial class MainWindow : Window
         }
 
         e.Handled = true;
+        var p = pt.Position;
+        double dx = p.X - _pressPixelX;
+        double dy = p.Y - _pressPixelY;
+        if (dx * dx + dy * dy > 16)
+        {
+            _touchMoved = true;
+            try { _tapAutoReleaseCts?.Cancel(); } catch { }
+        }
         if (TryMapPointerToNormalized(pt, out double nx, out double ny))
         {
             _ = Controller.SendTouchNormalizedAsync(true, nx, ny, isMove: true);
@@ -965,6 +1003,7 @@ public sealed partial class MainWindow : Window
 
     private void EndPointerTouch(PointerRoutedEventArgs e)
     {
+        try { _tapAutoReleaseCts?.Cancel(); } catch { }
         if (!_pointerDown)
         {
             return;

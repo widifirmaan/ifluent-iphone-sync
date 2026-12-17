@@ -2185,9 +2185,10 @@ public sealed class IphoneControllerService : IAsyncDisposable
         for (int attempt = 1; attempt <= 5 && !_isShuttingDown; attempt++)
         {
             RaiseLog($"[Display] Connection lost ({reason}); retrying mirror {attempt}/5...");
+            SetLocalStatus(ConnectionPhase.SearchingWifi, $"Retrying mirror {attempt}/5...", 0);
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(2), _lifetimeCts.Token).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(5), _lifetimeCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
