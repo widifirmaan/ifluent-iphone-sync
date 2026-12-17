@@ -260,8 +260,8 @@ public sealed class IphoneControllerService : IAsyncDisposable
                     await SafeHidAsync(async () =>
                     {
                         await hid.PressButtonAsync(IndigoButtonKind.Wake, holdMs: 65, _lifetimeCts.Token).ConfigureAwait(false);
-                        await Task.Delay(650, _lifetimeCts.Token).ConfigureAwait(false);
-                        await hid.SwipeUnlockFromBottomAsync(_lifetimeCts.Token).ConfigureAwait(false);
+                        await Task.Delay(900, _lifetimeCts.Token).ConfigureAwait(false);
+                        await hid.SwipeUnlockFromBottomAsync(_currentRotationDegrees, _lifetimeCts.Token).ConfigureAwait(false);
                     }).ConfigureAwait(false);
                 }
 

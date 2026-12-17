@@ -317,11 +317,11 @@ public sealed class HidController : IAsyncDisposable
         return SwipeAsync(start.X, start.Y, end.X, end.Y, steps: 8, stepDelayMs: 10, ct);
     }
 
-    public Task SwipeUnlockFromBottomAsync(CancellationToken ct = default)
+    public Task SwipeUnlockFromBottomAsync(int rotationDegrees = 0, CancellationToken ct = default)
     {
-        var start = MapNormalizedToIos(0.5, 0.96, 0);
-        var end = MapNormalizedToIos(0.5, 0.22, 0);
-        return SwipeAsync(start.X, start.Y, end.X, end.Y, steps: 9, stepDelayMs: 20, ct);
+        var start = MapNormalizedToIos(0.5, 0.985, rotationDegrees);
+        var end = MapNormalizedToIos(0.5, 0.12, rotationDegrees);
+        return SwipeAsync(start.X, start.Y, end.X, end.Y, steps: 12, stepDelayMs: 16, ct);
     }
 
     public Task SwipeBackAsync(int rotationDegrees = 0, CancellationToken ct = default)
@@ -777,7 +777,7 @@ public sealed class HidController : IAsyncDisposable
         await Task.Delay(wakeSettleMs, ct).ConfigureAwait(false);
 
         // 3. Swipe up reliably and barrier-sync on UniversalHID while Face ID transitions to Passcode UI.
-        await SwipeUnlockFromBottomAsync(ct).ConfigureAwait(false);
+        await SwipeUnlockFromBottomAsync(0, ct).ConfigureAwait(false);
         long rttSwipe = await BarrierPingAsync(_universalXpc, ct).ConfigureAwait(false);
         long maxRtt = Math.Max(rttWake, rttSwipe);
         int keypadSettleMs = Math.Clamp(1550 + (int)Math.Min(700, maxRtt), 1550, 2250);
