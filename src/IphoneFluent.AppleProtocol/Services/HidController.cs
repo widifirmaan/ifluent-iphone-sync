@@ -233,8 +233,8 @@ public sealed class HidController : IAsyncDisposable
         [0x02, (byte)(usage & 0xFF), (byte)(usage >> 8)];
 
     private static readonly long TimestampOrigin = Stopwatch.GetTimestamp();
-    private static long _lastTouchDownStopwatchTicks;
-    private static ulong _lastTouchDownMachTicks;
+    private long _lastTouchDownStopwatchTicks;
+    private ulong _lastTouchDownMachTicks;
 
     // HID report timestamps must use the phone's Mach absolute timebase (24 MHz ticks).
     // A wrong unit makes iOS scale every press duration: a normal tap becomes a long press.
@@ -1388,7 +1388,7 @@ public sealed class TrackpadScrollPlanner
     public const double RunwayMaxY = 0.84;
     public const double RunwayAnchorY = 0.50;
     public const double ScrollDistancePerNotch = 0.085;
-    public const double MaxNormalizedStepPerTick = 0.030;
+    public const double MaxNormalizedStepPerTick = 0.022;
     public const double MaxPendingNotches = 3.0;
     public const int StartDeadzoneDelta = 6;
     public const long IdleReleaseMs = 100;
