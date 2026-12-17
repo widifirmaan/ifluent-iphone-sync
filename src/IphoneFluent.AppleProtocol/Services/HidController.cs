@@ -235,7 +235,6 @@ public sealed class HidController : IAsyncDisposable
     private static readonly long TimestampOrigin = Stopwatch.GetTimestamp();
     private long _touchDownStopwatchTicks;
     private ulong _touchDownMachTicks;
-    private bool _touchHasMoved;
 
     // HID report timestamps must use the phone's Mach absolute timebase (24 MHz ticks).
     // A wrong unit makes iOS scale every press duration: a normal tap becomes a long press.
@@ -257,20 +256,10 @@ public sealed class HidController : IAsyncDisposable
         if (touching)
         {
             ulong nowMach = GetMonotonicMachTicks48();
-            if (!isMove)
+            if (_touchDownStopwatchTicks == 0 || !isMove)
             {
                 _touchDownStopwatchTicks = Stopwatch.GetTimestamp();
                 _touchDownMachTicks = nowMach;
-                _touchHasMoved = false;
-            }
-            else
-            {
-                if (_touchDownStopwatchTicks == 0)
-                {
-                    _touchDownStopwatchTicks = Stopwatch.GetTimestamp();
-                    _touchDownMachTicks = nowMach;
-                }
-                _touchHasMoved = true;
             }
             ts = nowMach;
         }
@@ -293,7 +282,6 @@ public sealed class HidController : IAsyncDisposable
                 ts = GetMonotonicMachTicks48();
             }
             _touchDownStopwatchTicks = 0;
-            _touchHasMoved = false;
         }
         byte[] report = BuildTouchscreenReport(state, x, y, ts);
         var msg = BuildUniversalSendXpc(report, MainTouchscreenServiceId);
