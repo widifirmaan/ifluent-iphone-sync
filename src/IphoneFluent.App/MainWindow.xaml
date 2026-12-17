@@ -7,6 +7,33 @@
     Title="iPhone Fluent Controller">
 
     <Grid x:Name="RootGrid" PreviewKeyDown="RootGrid_PreviewKeyDown" PreviewKeyUp="RootGrid_PreviewKeyUp">
+        <Grid.Resources>
+            <Style x:Key="ModalCardStyle" TargetType="Border">
+                <Setter Property="MaxWidth" Value="420" />
+                <Setter Property="Padding" Value="28" />
+                <Setter Property="CornerRadius" Value="14" />
+                <Setter Property="HorizontalAlignment" Value="Center" />
+                <Setter Property="VerticalAlignment" Value="Center" />
+                <Setter Property="Background" Value="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+            </Style>
+            <Style x:Key="ModalIconStyle" TargetType="FontIcon">
+                <Setter Property="FontSize" Value="36" />
+                <Setter Property="HorizontalAlignment" Value="Center" />
+                <Setter Property="Foreground" Value="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+            </Style>
+            <Style x:Key="ModalTitleStyle" TargetType="TextBlock" BasedOn="{StaticResource SubtitleTextBlockStyle}">
+                <Setter Property="HorizontalAlignment" Value="Center" />
+                <Setter Property="TextAlignment" Value="Center" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+            <Style x:Key="ModalSubtitleStyle" TargetType="TextBlock">
+                <Setter Property="Opacity" Value="0.82" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+                <Setter Property="TextAlignment" Value="Center" />
+            </Style>
+        </Grid.Resources>
         <Grid.RowDefinitions>
             <RowDefinition Height="32" />
             <RowDefinition Height="*" />
@@ -86,19 +113,12 @@
                                 IsHitTestVisible="False">
                                 <Border
                                     x:Name="LockedPrivacyBadge"
-                                    MaxWidth="320"
-                                    Padding="20,16"
-                                    CornerRadius="12"
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}"
-                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                    BorderThickness="1"
+                                    Style="{StaticResource ModalCardStyle}"
                                     Visibility="Collapsed">
                                     <StackPanel Spacing="6" HorizontalAlignment="Center">
-                                        <FontIcon Glyph="&#xE72E;" FontSize="26" HorizontalAlignment="Center" />
-                                        <TextBlock x:Name="LockedPrivacyTitleText" Text="iPhone Locked" Style="{StaticResource SubtitleTextBlockStyle}" HorizontalAlignment="Center" />
-                                        <TextBlock x:Name="LockedPrivacySubtitleText" Text="Screen blurred for privacy. Click Unlock below to resume." FontSize="12" Opacity="0.78" TextWrapping="Wrap" TextAlignment="Center" />
+                                        <FontIcon Glyph="&#xE72E;" Style="{StaticResource ModalIconStyle}" />
+                                        <TextBlock x:Name="LockedPrivacyTitleText" Text="iPhone Locked" Style="{StaticResource ModalTitleStyle}" />
+                                        <TextBlock x:Name="LockedPrivacySubtitleText" Text="Screen blurred for privacy. Click Unlock below to resume." Style="{StaticResource ModalSubtitleStyle}" FontSize="12" />
                                     </StackPanel>
                                 </Border>
                             </Border>
@@ -154,33 +174,20 @@
                             <!-- Disconnected / Provisioning Overlay Card -->
                             <Border
                                 x:Name="MirrorEmptyOverlay"
-                                MaxWidth="420"
-                                Padding="28"
-                                CornerRadius="14"
-                                HorizontalAlignment="Center"
-                                VerticalAlignment="Center"
-                                Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}"
-                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                BorderThickness="1">
+                                Style="{StaticResource ModalCardStyle}">
                                 <StackPanel Spacing="12">
                                     <FontIcon
                                         Glyph="&#xE8EA;"
-                                        FontSize="36"
-                                        HorizontalAlignment="Center"
-                                        Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                        Style="{StaticResource ModalIconStyle}" />
                                     <TextBlock
                                         x:Name="OverlayTitleText"
                                         Text="iPhone Disconnected"
-                                        Style="{StaticResource SubtitleTextBlockStyle}"
-                                        HorizontalAlignment="Center"
-                                        TextAlignment="Center" />
+                                        Style="{StaticResource ModalTitleStyle}" />
                                     <TextBlock
                                         x:Name="OverlaySubtitleText"
                                         Text=""
                                         Visibility="Collapsed"
-                                        TextWrapping="Wrap"
-                                        Opacity="0.82"
-                                        TextAlignment="Center" />
+                                        Style="{StaticResource ModalSubtitleStyle}" />
                                     <ProgressBar
                                         x:Name="OverlayProgressBar"
                                         Minimum="0"
@@ -206,35 +213,21 @@
                                 CornerRadius="12"
                                 Canvas.ZIndex="100">
                                 <Border
-                                    MaxWidth="360"
                                     Margin="18"
-                                    Padding="22"
-                                    CornerRadius="14"
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}"
-                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                    BorderThickness="1">
+                                    Style="{StaticResource ModalCardStyle}">
                                     <StackPanel Spacing="12">
                                         <FontIcon
                                             x:Name="CenterAlertIcon"
                                             Glyph="&#xE7BA;"
-                                            FontSize="32"
-                                            HorizontalAlignment="Center"
-                                            Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                            Style="{StaticResource ModalIconStyle}" />
                                         <TextBlock
                                             x:Name="CenterAlertTitleText"
                                             Text="Alert"
-                                            Style="{StaticResource SubtitleTextBlockStyle}"
-                                            HorizontalAlignment="Center"
-                                            TextAlignment="Center"
-                                            TextWrapping="Wrap" />
+                                            Style="{StaticResource ModalTitleStyle}" />
                                         <TextBlock
                                             x:Name="CenterAlertMessageText"
                                             Text=""
-                                            Opacity="0.86"
-                                            TextWrapping="Wrap"
-                                            TextAlignment="Center" />
+                                            Style="{StaticResource ModalSubtitleStyle}" />
                                         <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center" Margin="0,4,0,0">
                                             <Button
                                                 x:Name="CenterAlertActionBtn"
