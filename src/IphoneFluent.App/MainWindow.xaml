@@ -126,17 +126,13 @@
                             <!-- Large Clipboard File Transfer Progress HUD -->
                             <Border
                                 x:Name="ClipboardTransferOverlay"
-                                MaxWidth="360"
+                                Style="{StaticResource ModalCardStyle}"
                                 Margin="16,0,16,18"
-                                Padding="14,10"
-                                CornerRadius="10"
-                                HorizontalAlignment="Center"
+                                Padding="20,16"
+                                MaxWidth="360"
                                 VerticalAlignment="Bottom"
                                 Visibility="Collapsed"
                                 IsHitTestVisible="False"
-                                Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}"
-                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                BorderThickness="1"
                                 Canvas.ZIndex="80">
                                 <StackPanel Spacing="6" MinWidth="240">
                                     <Grid ColumnSpacing="8">
@@ -146,16 +142,16 @@
                                         </Grid.ColumnDefinitions>
                                         <TextBlock
                                             x:Name="ClipboardTransferTitleText"
-                                            Text="Uploading..."
+                                            Text="Syncing Clipboard"
+                                            Style="{StaticResource ModalTitleStyle}"
                                             FontSize="12"
-                                            FontWeight="SemiBold"
                                             TextTrimming="CharacterEllipsis" />
                                         <TextBlock
                                             x:Name="ClipboardTransferPercentText"
                                             Grid.Column="1"
                                             Text="0%"
                                             FontSize="12"
-                                            Opacity="0.82" />
+                                            Style="{StaticResource ModalSubtitleStyle}" />
                                     </Grid>
                                     <ProgressBar
                                         x:Name="ClipboardTransferProgressBar"

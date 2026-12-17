@@ -2630,9 +2630,8 @@ public sealed class IphoneControllerService : IAsyncDisposable
         }
 
         double pct = Math.Clamp(p.BytesTransferred * 100.0 / p.TotalBytes, 0, 100);
-        string verb = p.Direction == ClipboardTransferDirection.UploadToIphone ? "Uploading" : "Downloading";
-        _clipboardTransferTitle = $"{verb} {p.FileName}";
-        _clipboardTransferDetail = $"{p.BytesTransferred / (1024.0 * 1024.0):F2} / {p.TotalBytes / (1024.0 * 1024.0):F2} MB";
+        _clipboardTransferTitle = "Syncing Clipboard";
+        _clipboardTransferDetail = $"{p.FileName} • {p.BytesTransferred / (1024.0 * 1024.0):F2} / {p.TotalBytes / (1024.0 * 1024.0):F2} MB";
         _clipboardTransferPercent = pct;
         _isClipboardTransferActive = true;
         RaiseStateChanged();
