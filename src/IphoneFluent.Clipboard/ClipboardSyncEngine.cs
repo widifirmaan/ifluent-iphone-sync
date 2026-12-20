@@ -113,9 +113,6 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
         _session = session;
         ResetSyncState();
 
-        _pcBridge.LocalClipboardChanged -= OnLocalClipboardChanged;
-        _pcBridge.LocalClipboardChanged += OnLocalClipboardChanged;
-
         CancellationToken sessionToken;
         lock (_ctsLock)
         {
@@ -442,26 +439,32 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
                 break;
 
             case ClipboardContentKind.Image:
-                if (!string.IsNullOrEmpty(entry.LocalFilePath) && File.Exists(entry.LocalFilePath))
+                byte[] imageBytes = entry.RawPayload;
+                bool hasLocalImageFile = !string.IsNullOrEmpty(entry.LocalFilePath) && File.Exists(entry.LocalFilePath);
+                if (imageBytes.Length == 0 && hasLocalImageFile)
                 {
-                    await _pcBridge.SetFileAsync(entry.LocalFilePath, entry.RawPayload).ConfigureAwait(false);
+                    imageBytes = await File.ReadAllBytesAsync(entry.LocalFilePath!, sessionCt).ConfigureAwait(false);
                 }
-                else
+                if (hasLocalImageFile)
                 {
-                    await _pcBridge.SetBitmapAsync(entry.RawPayload).ConfigureAwait(false);
+                    await _pcBridge.SetFileAsync(entry.LocalFilePath!, entry.RawPayload is { Length: > 0 } ? entry.RawPayload : null).ConfigureAwait(false);
                 }
-                _loopGuard.RecordSync(LoopGuard.ComputePayloadHash(entry.RawPayload, "image"), ClipboardOrigin.IPhone, DateTimeOffset.UtcNow);
-                _loopGuard.RecordSync(LoopGuard.ComputePayloadHash(entry.RawPayload, "file"), ClipboardOrigin.IPhone, DateTimeOffset.UtcNow);
-                if (_rpcClient is not null && _session is not null)
+                else if (imageBytes.Length > 0)
+                {
+                    await _pcBridge.SetBitmapAsync(imageBytes).ConfigureAwait(false);
+                }
+                _loopGuard.RecordSync(LoopGuard.ComputePayloadHash(imageBytes, "image"), ClipboardOrigin.IPhone, DateTimeOffset.UtcNow);
+                _loopGuard.RecordSync(LoopGuard.ComputePayloadHash(imageBytes, "file"), ClipboardOrigin.IPhone, DateTimeOffset.UtcNow);
+                if (imageBytes.Length > 0 && _rpcClient is not null && _session is not null)
                 {
                     string imgFileName = !string.IsNullOrWhiteSpace(entry.Title)
                         ? Path.GetFileName(entry.Title)
                         : "clipboard-image.png";
-                    var onProgress = CreateThrottledProgressReporter(ClipboardTransferDirection.UploadToIphone, imgFileName, entry.RawPayload.Length);
+                    var onProgress = CreateThrottledProgressReporter(ClipboardTransferDirection.UploadToIphone, imgFileName, imageBytes.Length);
                     try
                     {
                         RecordSelfSetChangeCount(await ExecuteRpcWithAutoHealAsync(
-                            (rpc, token) => rpc.SetImageFileAsync(entry.RawPayload, PasteboardUtis.Png, imgFileName, ct: token, onProgress: onProgress),
+                            (rpc, token) => rpc.SetImageFileAsync(imageBytes, PasteboardUtis.Png, imgFileName, ct: token, onProgress: onProgress),
                             sessionCt).ConfigureAwait(false));
                     }
                     finally
@@ -1289,6 +1292,17 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
         return primaryFileUti is null;
     }
 
+    private static readonly string[] FilenameLookupKeys =
+    [
+        PasteboardUtis.PromisedSuggestedFileName,
+        PasteboardUtis.PromisedFileName,
+        PasteboardUtis.Filename,
+        PasteboardUtis.FileUrl,
+        PasteboardUtis.FinodeFile,
+        PasteboardUtis.FinderNoderef,
+        "com.apple.finder.node"
+    ];
+
     private async Task<string?> ResolveFilenameAsync(PasteboardItem item, CancellationToken ct)
     {
         if (PasteboardUtis.ExtractItemFilename(item) is { } inlineName)
@@ -1296,16 +1310,7 @@ public sealed class ClipboardSyncEngine : IAsyncDisposable
             return inlineName;
         }
 
-        foreach (string key in new[]
-        {
-            PasteboardUtis.PromisedSuggestedFileName,
-            PasteboardUtis.PromisedFileName,
-            PasteboardUtis.Filename,
-            PasteboardUtis.FileUrl,
-            PasteboardUtis.FinodeFile,
-            PasteboardUtis.FinderNoderef,
-            "com.apple.finder.node"
-        })
+        foreach (string key in FilenameLookupKeys)
         {
             if (!item.Types.Contains(key, StringComparer.OrdinalIgnoreCase)) continue;
             byte[]? bytes;

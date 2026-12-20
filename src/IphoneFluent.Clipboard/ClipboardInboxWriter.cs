@@ -58,6 +58,7 @@ public sealed class ClipboardInboxWriter
         string safeName = BuildFinalFilename(rawFilename, defaultExt);
         string partPath = AllocatePartPath(safeName);
         string finalPath = partPath[..^PartSuffix.Length];
+        bool committed = false;
 
         try
         {
@@ -84,7 +85,6 @@ public sealed class ClipboardInboxWriter
                     try
                     {
                         File.Move(partPath, candidate, overwrite: false);
-                        partPath = candidate;
                         finalPath = candidate;
                         moved = true;
                     }
@@ -96,16 +96,16 @@ public sealed class ClipboardInboxWriter
                 {
                     string unique = Path.Combine(InboxDirectory, $"{stem}-{Guid.NewGuid():N}{ext}");
                     File.Move(partPath, unique, overwrite: false);
-                    partPath = unique;
                     finalPath = unique;
                 }
             }
+            committed = true;
             EnforceQuotaKeepingFile(finalPath);
             return finalPath;
         }
         catch
         {
-            if (File.Exists(partPath))
+            if (!committed && File.Exists(partPath))
             {
                 try { File.Delete(partPath); } catch { }
             }

@@ -39,8 +39,14 @@ public sealed class TunnelUdpSocket : IDisposable
 
     internal void Fail(Exception ex) => _inbound.Writer.TryComplete(ex);
 
+    private int _disposeStarted;
+
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+        {
+            return;
+        }
         _inbound.Writer.TryComplete();
         _stack.ReleaseUdpSocket(LocalPort);
     }

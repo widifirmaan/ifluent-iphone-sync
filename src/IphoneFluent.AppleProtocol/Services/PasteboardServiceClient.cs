@@ -210,6 +210,8 @@ public static partial class PasteboardUtis
         Heic, Heif, "com.microsoft.bmp", "public.avif", "public.svg-image", "com.microsoft.ico"
     ];
 
+    private static readonly string[] BookmarkUtis = [FinodeFile, FinderNoderef, "com.apple.finder.node"];
+
     public static bool IsImageUti(string uti) => ImageUtis.Contains(uti, StringComparer.OrdinalIgnoreCase);
 
     public static bool IsMetadataOnlyUti(string uti)
@@ -537,7 +539,7 @@ public static partial class PasteboardUtis
             return leafFromFileUrl;
         }
 
-        foreach (string bmUti in new[] { FinodeFile, FinderNoderef, "com.apple.finder.node" })
+        foreach (string bmUti in BookmarkUtis)
         {
             var entry = item.Data.FirstOrDefault(e => string.Equals(e.Uti, bmUti, StringComparison.OrdinalIgnoreCase));
             if (entry?.Payload is PasteboardPayload.Inline inline &&
@@ -956,7 +958,7 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
         Action<long, long>? onProgress = null)
     {
         var variants = new List<(string Uti, byte[] Bytes)> { (uti, bytes) };
-        AppendFileMetadataVariants(variants, uti, fileName);
+        AppendFileMetadataVariants(variants, fileName);
         if (!string.Equals(uti, PasteboardUtis.PlainData, StringComparison.Ordinal) &&
             (bytes.Length <= PlainDataFallbackMaxBytes ||
              string.Equals(PasteboardUtis.ExtensionForUti(uti), ".bin", StringComparison.OrdinalIgnoreCase)))
@@ -985,7 +987,7 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
         {
             variants.Add((PasteboardUtis.Png, fallbackPngTwin));
         }
-        AppendFileMetadataVariants(variants, uti, fileName);
+        AppendFileMetadataVariants(variants, fileName);
         if (!string.Equals(uti, PasteboardUtis.PlainData, StringComparison.Ordinal) &&
             bytes.Length <= PlainDataFallbackMaxBytes)
         {
@@ -1017,7 +1019,7 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
         return PasteboardSnapshot.Parse(push);
     }
 
-    private static void AppendFileMetadataVariants(List<(string Uti, byte[] Bytes)> variants, string primaryUti, string? fileName)
+    private static void AppendFileMetadataVariants(List<(string Uti, byte[] Bytes)> variants, string? fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName)) return;
         string trimmed = Path.GetFileName(fileName.Trim());

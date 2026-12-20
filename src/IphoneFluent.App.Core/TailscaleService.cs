@@ -588,7 +588,7 @@ public sealed class TailscaleService
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            try { if (!proc.HasExited) proc.Kill(true); } catch { }
+            await KillAndDrainAsync(proc, outTask, errTask).ConfigureAwait(false);
             throw;
         }
         catch (OperationCanceledException)

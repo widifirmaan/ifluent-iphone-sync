@@ -2245,6 +2245,10 @@ public sealed class IphoneControllerService : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            RefreshSavedDevices();
+            SetLocalStatus(ConnectionPhase.Idle, string.Empty, 0);
+            RaiseBanner("Could not connect: timed out searching for iPhone.", InfoBarSeverityKind.Warning);
+            RaiseLog("[Wireless Timeout] Connect attempt timed out.");
         }
         catch (Exception ex)
         {

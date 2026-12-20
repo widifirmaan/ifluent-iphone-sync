@@ -544,18 +544,15 @@ public sealed class WindowsClipboardBridge
         }
         int total = checked((int)size);
         byte[] bytes = new byte[total];
-        using var reader = new DataReader(stream.GetInputStreamAt(0));
+        stream.Seek(0);
+        using var netStream = stream.AsStreamForRead();
         int offset = 0;
         while (offset < total)
         {
-            uint loaded = await reader.LoadAsync((uint)(total - offset)).AsTask().ConfigureAwait(false);
-            if (loaded == 0) break;
-            byte[] chunk = new byte[loaded];
-            reader.ReadBytes(chunk);
-            System.Buffer.BlockCopy(chunk, 0, bytes, offset, (int)loaded);
-            offset += (int)loaded;
+            int read = await netStream.ReadAsync(bytes.AsMemory(offset, total - offset)).ConfigureAwait(false);
+            if (read == 0) break;
+            offset += read;
         }
-        try { reader.DetachStream(); } catch { }
         return offset == total ? bytes : bytes[..offset];
     }
 

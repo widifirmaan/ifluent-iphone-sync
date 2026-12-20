@@ -69,7 +69,7 @@ public sealed class RemotePairingClient : IAsyncDisposable, IDisposable
 
         var (priv, pub) = AppleCrypto.GenerateEd25519KeyPair();
         var fresh = new RemotePairingIdentity(
-            existingIdentity?.Identifier ?? AppleCrypto.CreateUuidV3Dns(_sendingHost),
+            AppleCrypto.CreateUuidV3Dns(_sendingHost),
             pub,
             priv,
             null,
@@ -472,6 +472,10 @@ public sealed class RemotePairingClient : IAsyncDisposable, IDisposable
     private async Task WriteFrameJsonAsync(JsonObject envelope, CancellationToken ct)
     {
         byte[] json = Encoding.UTF8.GetBytes(envelope.ToJsonString());
+        if (json.Length > ushort.MaxValue)
+        {
+            throw new RemotePairingException($"RPPairing frame too large ({json.Length} bytes).");
+        }
         byte[] frame = new byte[Magic.Length + 2 + json.Length];
         Buffer.BlockCopy(Magic, 0, frame, 0, Magic.Length);
         BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(Magic.Length, 2), (ushort)json.Length);

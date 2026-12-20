@@ -105,9 +105,6 @@ public sealed partial class MainWindow : Window
     private static extern nint CallWindowProc(nint lpPrevWndFunc, nint hWnd, uint msg, nint wParam, nint lParam);
 
     [DllImport("user32.dll")]
-    private static extern bool IsIconic(nint hWnd);
-
-    [DllImport("user32.dll")]
     private static extern bool ShowWindow(nint hWnd, int nCmdShow);
 
     [DllImport("user32.dll")]
@@ -1710,8 +1707,7 @@ public sealed partial class MainWindow : Window
         {
             if (_hwnd != 0)
             {
-                if (IsIconic(_hwnd)) ShowWindow(_hwnd, 9);
-                ShowWindow(_hwnd, 9);
+                ShowWindow(_hwnd, SwRestore);
                 SetForegroundWindow(_hwnd);
             }
             Activate();
@@ -1781,6 +1777,11 @@ public sealed partial class MainWindow : Window
             if (Shell_NotifyIcon(NimAdd, ref nid))
             {
                 _trayIconAdded = true;
+            }
+            else if (_trayIconHandle != nint.Zero)
+            {
+                DestroyIcon(_trayIconHandle);
+                _trayIconHandle = nint.Zero;
             }
         }
         catch

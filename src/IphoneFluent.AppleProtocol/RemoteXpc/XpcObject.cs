@@ -382,7 +382,7 @@ public sealed class XpcObject
 
     private static ReadOnlySpan<byte> ReadSlice(ReadOnlySpan<byte> buf, ref int offset, int len)
     {
-        if (offset + len > buf.Length)
+        if (len < 0 || offset < 0 || offset > buf.Length || len > buf.Length - offset)
         {
             throw new FormatException("Unexpected EOF in XPCObject.");
         }
