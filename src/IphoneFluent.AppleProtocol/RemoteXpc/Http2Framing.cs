@@ -26,6 +26,7 @@ public abstract record Http2Frame(uint StreamId)
 {
     public sealed record DataFrame(uint StreamId, byte[] Payload, bool EndStream) : Http2Frame(StreamId);
     public sealed record HeadersFrame(uint StreamId) : Http2Frame(StreamId);
+    public sealed record IgnoredFrame(uint StreamId, Http2FrameType Type) : Http2Frame(StreamId);
     public sealed record RstStreamFrame(uint StreamId, uint ErrorCode) : Http2Frame(StreamId);
     public sealed record SettingsFrame(uint StreamId, byte Flags, IReadOnlyList<Http2Setting> Settings) : Http2Frame(StreamId);
     public sealed record PingFrame(uint StreamId, byte Flags, byte[] OpaqueData) : Http2Frame(StreamId);
@@ -111,8 +112,8 @@ public static class Http2Codec
                 break;
 
             default:
-                // Ignore non-critical unknown HTTP/2 extension frames (e.g. PING/PRIORITY) instead of tearing down XPC.
-                frame = new Http2Frame.HeadersFrame(streamId);
+                // Ignore non-critical unknown HTTP/2 frames (e.g. PRIORITY) without fabricating Headers.
+                frame = new Http2Frame.IgnoredFrame(streamId, type);
                 break;
         }
 

@@ -146,19 +146,8 @@ public static class MediaNegotiation
             m.WriteUInt(1, sessionId);
             m.WriteUInt(2, 0);
 
-            // H.264 PT 123 fallback descriptor
-            m.WriteMessage(3, c =>
-            {
-                c.WriteUInt(1, 123);
-                WriteFormatDesc(c, 1);
-                WriteFormatDesc(c, 2);
-                WriteFormatDesc(c, 1);
-                WriteFormatDesc(c, 2);
-                c.WriteString(3, "FLS;SW:1;");
-                c.WriteUInt(4, 1);
-            });
-
-            // HEVC PT 100 primary descriptor
+            // HEVC-only offer: the depacketizer parses RFC 7798 HEVC exclusively, so do not
+            // advertise H.264 (PT 123) which the iPhone could otherwise select.
             m.WriteMessage(3, c =>
             {
                 c.WriteUInt(1, 100);

@@ -16,12 +16,17 @@ public sealed class SingleInstanceGuard : IDisposable
 
     public SingleInstanceGuard(string name = @"Local\IphoneFluent.Controller.SingleInstance")
     {
-        _mutex = new Mutex(initiallyOwned: true, name, out bool createdNew);
-        IsPrimary = createdNew;
-        if (createdNew)
+        // Create the activation event before the mutex: a secondary instance can only discover
+        // it lost the race by opening the mutex, so the event must already exist by then.
+        try
         {
             _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, name + ".Activate");
         }
+        catch
+        {
+        }
+        _mutex = new Mutex(initiallyOwned: true, name, out bool createdNew);
+        IsPrimary = createdNew;
     }
 
     /// <summary>Called by a secondary instance to ask the primary instance to activate.</summary>
@@ -64,10 +69,8 @@ public sealed class SingleInstanceGuard : IDisposable
         _disposed = true;
         try { _registration?.Unregister(null); } catch { }
         try { _activateEvent?.Dispose(); } catch { }
-        if (IsPrimary)
-        {
-            try { _mutex.ReleaseMutex(); } catch { }
-        }
+        // The mutex is abandoned when the process exits, which releases it just as reliably as
+        // ReleaseMutex; calling that here throws because Dispose usually runs on a non-owner thread.
         try { _mutex.Dispose(); } catch { }
     }
 }

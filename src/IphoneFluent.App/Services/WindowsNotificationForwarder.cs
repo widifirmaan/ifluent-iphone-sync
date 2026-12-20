@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using IphoneFluent.AppleProtocol.Services.Ancs;
@@ -18,7 +19,10 @@ public sealed class WindowsNotificationForwarder
     public const string ToastGroup = "ancs";
 
     private readonly object _initSync = new();
-    private bool _registered;
+    private volatile bool _registered;
+    // WinRT toast objects must stay rooted until dismissed/failed or their Activated handler
+    // can be collected before the user clicks the toast.
+    private readonly ConcurrentDictionary<uint, ToastNotification> _activeToasts = new();
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
     private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
@@ -74,15 +78,35 @@ public sealed class WindowsNotificationForwarder
                 SuppressPopup = false
             };
 
+            void RemoveThisToast()
+            {
+                // Only remove this exact toast: ANCS reuses UIDs, so a stale toast's event must
+                // not drop the root of a newer toast registered under the same UID.
+                ((System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<uint, ToastNotification>>)_activeToasts)
+                    .Remove(new System.Collections.Generic.KeyValuePair<uint, ToastNotification>(item.NotificationUid, toast));
+            }
+
             if (onActivated is not null)
             {
                 toast.Activated += (_, _) =>
                 {
+                    RemoveThisToast();
                     try { onActivated(); } catch { }
                 };
             }
+            toast.Failed += (_, _) => RemoveThisToast();
+            toast.Dismissed += (_, _) => RemoveThisToast();
 
-            ToastNotificationManager.CreateToastNotifier(Aumid).Show(toast);
+            _activeToasts[item.NotificationUid] = toast;
+            try
+            {
+                ToastNotificationManager.CreateToastNotifier(Aumid).Show(toast);
+            }
+            catch
+            {
+                RemoveThisToast();
+                throw;
+            }
             return true;
         }
         catch (Exception ex)
@@ -94,6 +118,7 @@ public sealed class WindowsNotificationForwarder
 
     public void DismissToast(uint notificationUid)
     {
+        _activeToasts.TryRemove(notificationUid, out _);
         try
         {
             ToastNotificationManager.History.Remove(
@@ -108,6 +133,8 @@ public sealed class WindowsNotificationForwarder
 
     public void ClearDelivered()
     {
+        // Do not drop roots for still-displayed toasts: their Activated handlers must survive
+        // until Windows dismisses them. Only clear the history list.
         try
         {
             ToastNotificationManager.History.RemoveGroup(ToastGroup, Aumid);

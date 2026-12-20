@@ -56,8 +56,8 @@ public sealed class ClipboardInboxWriter
             defaultExt = sniffed;
         }
         string safeName = BuildFinalFilename(rawFilename, defaultExt);
-        string finalPath = AllocateUniquePath(safeName);
-        string partPath = Path.Combine(InboxDirectory, Path.GetFileName(finalPath) + ".part");
+        string partPath = AllocatePartPath(safeName);
+        string finalPath = partPath[..^PartSuffix.Length];
 
         try
         {
@@ -66,7 +66,40 @@ public sealed class ClipboardInboxWriter
                 await fs.WriteAsync(payload, ct).ConfigureAwait(false);
                 await fs.FlushAsync(ct).ConfigureAwait(false);
             }
-            File.Move(partPath, finalPath, overwrite: false);
+            try
+            {
+                File.Move(partPath, finalPath, overwrite: false);
+            }
+            catch (IOException)
+            {
+                // Another writer claimed the final name (or the move raced): move the staged
+                // payload to a unique name instead of deleting it.
+                bool moved = false;
+                string stem = Path.GetFileNameWithoutExtension(safeName);
+                string ext = Path.GetExtension(safeName);
+                for (int i = 1; i < 1000 && !moved; i++)
+                {
+                    string candidate = Path.Combine(InboxDirectory, $"{stem}-{i}{ext}");
+                    if (File.Exists(candidate)) continue;
+                    try
+                    {
+                        File.Move(partPath, candidate, overwrite: false);
+                        partPath = candidate;
+                        finalPath = candidate;
+                        moved = true;
+                    }
+                    catch (IOException)
+                    {
+                    }
+                }
+                if (!moved)
+                {
+                    string unique = Path.Combine(InboxDirectory, $"{stem}-{Guid.NewGuid():N}{ext}");
+                    File.Move(partPath, unique, overwrite: false);
+                    partPath = unique;
+                    finalPath = unique;
+                }
+            }
             EnforceQuotaKeepingFile(finalPath);
             return finalPath;
         }
@@ -94,8 +127,10 @@ public sealed class ClipboardInboxWriter
         }
 
         string cleaned = sb.ToString();
-        string stem = Path.GetFileNameWithoutExtension(cleaned);
-        if (!string.IsNullOrEmpty(stem) && ReservedWindowsNames.Contains(stem))
+        // Windows reserves device names before the first dot (e.g. CON.tar.gz), not just the final stem.
+        int firstDot = cleaned.IndexOf('.');
+        string deviceBase = firstDot >= 0 ? cleaned[..firstDot] : cleaned;
+        if (!string.IsNullOrEmpty(deviceBase) && ReservedWindowsNames.Contains(deviceBase))
         {
             cleaned = "_" + cleaned;
         }
@@ -157,17 +192,34 @@ public sealed class ClipboardInboxWriter
         return sanitized;
     }
 
-    private string AllocateUniquePath(string fileName)
+    private const string PartSuffix = ".part";
+
+    // Reserves the staging file atomically with FileMode.CreateNew, so two concurrent
+    // writes can never pick the same destination name.
+    private string AllocatePartPath(string fileName)
     {
         string stem = Path.GetFileNameWithoutExtension(fileName);
         string ext = Path.GetExtension(fileName);
         for (int i = 0; i < 1000; i++)
         {
             string candidate = i == 0 ? fileName : $"{stem}-{i}{ext}";
-            string full = Path.Combine(InboxDirectory, candidate);
-            if (!File.Exists(full)) return full;
+            if (File.Exists(Path.Combine(InboxDirectory, candidate)))
+            {
+                continue;
+            }
+            string part = Path.Combine(InboxDirectory, candidate + PartSuffix);
+            try
+            {
+                using (new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+                return part;
+            }
+            catch (IOException) when (File.Exists(part))
+            {
+            }
         }
-        return Path.Combine(InboxDirectory, $"{stem}-{Guid.NewGuid():N}{ext}");
+        string unique = Path.Combine(InboxDirectory, $"{stem}-{Guid.NewGuid():N}{ext}{PartSuffix}");
+        using (new FileStream(unique, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        return unique;
     }
 
     private void EnforceQuotaKeepingFile(string newestFilePath)

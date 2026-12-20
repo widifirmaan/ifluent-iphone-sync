@@ -63,7 +63,6 @@ public class AudioAndScreenDimTests
         await using var hid = HidController.CreateForTesting(indigoOut, uniOut);
 
         Assert.False(hid.IsScreenDimmed);
-        Assert.False(hid.IsSpeakerMutedForForward);
 
         // Undim before dimming is an idempotent no-op
         Assert.False(await hid.UndimScreenAsync(steps: 4, holdMs: 0, pauseMs: 0));
@@ -88,14 +87,6 @@ public class AudioAndScreenDimTests
         // Duplicate undim is no-op
         Assert.False(await hid.UndimScreenAsync(steps: 2, holdMs: 0, pauseMs: 0));
         Assert.Equal(bytesAfterUndim, indigoOut.Length);
-
-        // Speaker zero-double mute & restore guard
-        Assert.False(await hid.RestoreIphoneSpeakerAfterForwardAsync(steps: 2, holdMs: 0, pauseMs: 0));
-        Assert.True(await hid.MuteIphoneSpeakerForForwardAsync(steps: 4, holdMs: 0, pauseMs: 0));
-        Assert.True(hid.IsSpeakerMutedForForward);
-        Assert.False(await hid.MuteIphoneSpeakerForForwardAsync(steps: 4, holdMs: 0, pauseMs: 0));
-        Assert.True(await hid.RestoreIphoneSpeakerAfterForwardAsync(steps: 2, holdMs: 0, pauseMs: 0));
-        Assert.False(hid.IsSpeakerMutedForForward);
     }
 
     [Fact]
@@ -524,7 +515,9 @@ public class AudioAndScreenDimTests
                 moves.Add(st);
             }
         }
-        Assert.True(moves.Count >= 4);
+        // One 120 notch = ScrollDistancePerNotch of travel, split into rate-capped 0.03 ticks.
+        int expectedTicks = (int)Math.Ceiling(TrackpadScrollPlanner.ScrollDistancePerNotch / TrackpadScrollPlanner.MaxNormalizedStepPerTick);
+        Assert.True(moves.Count >= expectedTicks);
         Assert.All(moves, m => Assert.NotEqual(ScrollActionKind.BrakeAndRelease, m.Kind));
 
         // Continuous Precision Trackpad push past upper runway must emit ResetRunwayAndMove seamlessly.
@@ -556,6 +549,55 @@ public class AudioAndScreenDimTests
         }
         Assert.Equal(ScrollActionKind.BrakeAndRelease, finalCmd.Kind);
         Assert.False(planner.IsActive);
+    }
+
+    [Fact]
+    public void TrackpadScrollPlanner_ReverseWheelCancelsPendingDeltaAndCancelReleasesActiveDrag()
+    {
+        var planner = new TrackpadScrollPlanner();
+        planner.AddWheelDelta(120, 0.50, 0);
+        var first = planner.Step(0);
+        Assert.Equal(ScrollActionKind.BeginAndMove, first.Kind);
+
+        // A large reverse notch must discard leftover forward pending delta instead of netting out.
+        planner.AddWheelDelta(-120, 0.50, 16);
+        var reversed = planner.Step(16);
+        Assert.Equal(ScrollActionKind.Move, reversed.Kind);
+        Assert.True(reversed.ToY < reversed.FromY, "Reversed wheel must drag the opposite direction.");
+
+        var cancel = planner.CancelActive();
+        Assert.NotNull(cancel);
+        Assert.Equal(ScrollActionKind.BrakeAndRelease, cancel!.Value.Kind);
+        Assert.False(planner.IsActive);
+        Assert.Null(planner.CancelActive());
+    }
+
+    [Fact]
+    public void HidController_ReleaseTimestampShortensQuickTapAndNeverMovesBackwards()
+    {
+        // Quick tap: release is reported 40 ms after touch-down regardless of actual elapsed time.
+        ulong shortened = HidController.ComputeReleaseTimestamp(
+            touchDownMach: 1_000_000,
+            lastTouchMach: 1_000_000,
+            elapsedMs: 120,
+            nowMach: 1_000_000 + 2_880_000);
+        Assert.Equal(1_000_000UL + HidController.TapReportedDurationTicks, shortened);
+
+        // A move sample stamped later than the shortened release must win, with a +1 ms delta.
+        ulong clamped = HidController.ComputeReleaseTimestamp(
+            touchDownMach: 1_000_000,
+            lastTouchMach: 1_000_000 + 5_000_000,
+            elapsedMs: 120,
+            nowMach: 1_000_000 + 5_100_000);
+        Assert.Equal(1_000_000UL + 5_000_000 + 24_000, clamped);
+
+        // Long press past the threshold reports the real clock.
+        ulong real = HidController.ComputeReleaseTimestamp(
+            touchDownMach: 1_000_000,
+            lastTouchMach: 1_000_000,
+            elapsedMs: HidController.TapShortenThresholdMs,
+            nowMach: 99_000_000);
+        Assert.Equal(99_000_000UL, real);
     }
 
     [Fact]

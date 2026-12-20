@@ -131,9 +131,13 @@ public static class AppleSrp6a
 
     private static BigInteger ComputeU(ReadOnlySpan<byte> aBytes, ReadOnlySpan<byte> bBytes)
     {
+        // Apple's SRP hashes PAD(A) | PAD(B) at the full 384-byte modulus width, not minimal
+        // big-endian encodings; short ephemerals must still occupy the same hash input length.
+        byte[] aPad = PadToPrime(aBytes);
+        byte[] bPad = PadToPrime(bBytes);
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA512);
-        sha.AppendData(aBytes);
-        sha.AppendData(bBytes);
+        sha.AppendData(aPad);
+        sha.AppendData(bPad);
         return new BigInteger(sha.GetHashAndReset(), isUnsigned: true, isBigEndian: true);
     }
 
@@ -193,8 +197,10 @@ public static class AppleSrp6a
 
     private static byte[] ComputeM2(ReadOnlySpan<byte> aBytes, ReadOnlySpan<byte> m1, ReadOnlySpan<byte> key)
     {
+        // Apple's SRP hashes PAD(A) at full modulus width, exactly like ComputeM1/ComputeU.
+        byte[] aPad = PadToPrime(aBytes);
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA512);
-        sha.AppendData(aBytes);
+        sha.AppendData(aPad);
         sha.AppendData(m1);
         sha.AppendData(key);
         return sha.GetHashAndReset();

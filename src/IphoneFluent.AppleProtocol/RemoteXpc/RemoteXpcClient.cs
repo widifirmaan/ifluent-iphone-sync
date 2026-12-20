@@ -17,9 +17,11 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
     private const int MaxFramePayload = 16384;
 
     private readonly Stream _stream;
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _readLock = new(1, 1);
     private readonly object _stateLock = new();
+    private readonly object _partialLock = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly Dictionary<uint, Queue<byte[]>> _streamQueues = new();
     private readonly Dictionary<uint, List<TaskCompletionSource>> _dataWaiters = new();
@@ -150,31 +152,39 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
 
     public async Task DoHandshakeAsync(CancellationToken ct = default)
     {
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await _stream.WriteAsync(Http2Codec.ClientPreface, ct).ConfigureAwait(false);
-            await _stream.WriteAsync(Http2Codec.SerializeSettings([
-                new Http2Setting(Http2SettingId.MaxConcurrentStreams, 100),
-                new Http2Setting(Http2SettingId.InitialWindowSize, 1048576)
-            ]), ct).ConfigureAwait(false);
-            await _stream.WriteAsync(Http2Codec.SerializeWindowUpdate(0, 983041), ct).ConfigureAwait(false);
-            await _stream.WriteAsync(Http2Codec.SerializeHeaders(RootChannel), ct).ConfigureAwait(false);
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await _stream.WriteAsync(Http2Codec.ClientPreface, ct).ConfigureAwait(false);
+                await _stream.WriteAsync(Http2Codec.SerializeSettings([
+                    new Http2Setting(Http2SettingId.MaxConcurrentStreams, 100),
+                    new Http2Setting(Http2SettingId.InitialWindowSize, 1048576)
+                ]), ct).ConfigureAwait(false);
+                await _stream.WriteAsync(Http2Codec.SerializeWindowUpdate(0, 983041), ct).ConfigureAwait(false);
+                await _stream.WriteAsync(Http2Codec.SerializeHeaders(RootChannel), ct).ConfigureAwait(false);
 
-            var initEmptyDict = new XpcMessage(XpcFlags.AlwaysSet, _rootMessageId, XpcObject.Dict()).Encode();
-            await SendHttp2DataWithWriteLockAsync(RootChannel, initEmptyDict, false, ct).ConfigureAwait(false);
+                var initEmptyDict = new XpcMessage(XpcFlags.AlwaysSet, _rootMessageId, XpcObject.Dict()).Encode();
+                await SendHttp2DataWithWriteLockAsync(RootChannel, initEmptyDict, false, ct).ConfigureAwait(false);
 
-            await _stream.WriteAsync(Http2Codec.SerializeHeaders(ReplyChannel), ct).ConfigureAwait(false);
-            var replyInit = new XpcMessage(XpcFlags.InitHandshake | XpcFlags.AlwaysSet, _rootMessageId, null).Encode();
-            await SendHttp2DataWithWriteLockAsync(ReplyChannel, replyInit, false, ct).ConfigureAwait(false);
+                await _stream.WriteAsync(Http2Codec.SerializeHeaders(ReplyChannel), ct).ConfigureAwait(false);
+                var replyInit = new XpcMessage(XpcFlags.InitHandshake | XpcFlags.AlwaysSet, _rootMessageId, null).Encode();
+                await SendHttp2DataWithWriteLockAsync(ReplyChannel, replyInit, false, ct).ConfigureAwait(false);
 
-            var weirdInit = new XpcMessage(XpcFlags.InitPostData, _rootMessageId, null).Encode();
-            await SendHttp2DataWithWriteLockAsync(RootChannel, weirdInit, false, ct).ConfigureAwait(false);
-            await _stream.FlushAsync(ct).ConfigureAwait(false);
+                var weirdInit = new XpcMessage(XpcFlags.InitPostData, _rootMessageId, null).Encode();
+                await SendHttp2DataWithWriteLockAsync(RootChannel, weirdInit, false, ct).ConfigureAwait(false);
+                await _stream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
         finally
         {
-            _writeLock.Release();
+            _sendLock.Release();
         }
     }
 
@@ -209,17 +219,25 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
         }
         byte[] payload = new XpcMessage(flags, _rootMessageId, obj).Encode();
 
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ThrowIfFaulted();
-            await SendHttp2DataWithWriteLockAsync(RootChannel, payload, endStream: false, ct, onSendProgress)
-                .ConfigureAwait(false);
-            await _stream.FlushAsync(ct).ConfigureAwait(false);
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                ThrowIfFaulted();
+                await SendHttp2DataWithWriteLockAsync(RootChannel, payload, endStream: false, ct, onSendProgress)
+                    .ConfigureAwait(false);
+                await _stream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
         finally
         {
-            _writeLock.Release();
+            _sendLock.Release();
         }
     }
 
@@ -229,10 +247,25 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
         long? expectedBytes = null,
         Action<long, long>? onReceiveProgress = null)
     {
+        TimeSpan timeoutValue = timeout ?? TimeSpan.FromSeconds(30);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(timeout ?? TimeSpan.FromSeconds(30));
-        return await ReceiveFromChannelAsync(ReplyChannel, cts.Token, expectedBytes, onReceiveProgress)
-            .ConfigureAwait(false);
+        if (timeoutValue != Timeout.InfiniteTimeSpan)
+        {
+            cts.CancelAfter(timeoutValue);
+        }
+        try
+        {
+            return await ReceiveFromChannelAsync(ReplyChannel, cts.Token, expectedBytes, onReceiveProgress)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // A timed-out request may still receive a late reply on the uncorrelated ReplyChannel.
+            // Poison the client so follow-up calls cannot consume that stale reply as their own.
+            var timeoutEx = new TimeoutException($"Timed out waiting for RemoteXPC reply after {timeoutValue}.");
+            MarkFaulted(timeoutEx);
+            throw new TimeoutException(timeoutEx.Message, timeoutEx);
+        }
     }
 
     public Task<PlistValue> ReceiveRootAsync(CancellationToken ct = default) =>
@@ -244,44 +277,52 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
         Action<int, int>? onProgress = null,
         CancellationToken ct = default)
     {
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ThrowIfFaulted();
-            uint streamId = _nextOutboundFileStream;
-            _nextOutboundFileStream += 2;
-            lock (_stateLock)
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
             {
-                _finishedFileTransferStreams.Add(streamId);
-            }
-
-            await _stream.WriteAsync(Http2Codec.SerializeHeaders(streamId), ct).ConfigureAwait(false);
-            byte[] preamble = new XpcMessage(XpcFlags.FileTxStreamRequest | XpcFlags.AlwaysSet, transferId, null).Encode();
-            await SendHttp2DataWithWriteLockAsync(streamId, preamble, endStream: false, ct).ConfigureAwait(false);
-
-            int total = data.Length;
-            onProgress?.Invoke(0, total);
-
-            if (total > 0)
-            {
-                const int chunkSize = 64 * 1024;
-                int sent = 0;
-                while (sent < total)
+                ThrowIfFaulted();
+                uint streamId = _nextOutboundFileStream;
+                _nextOutboundFileStream += 2;
+                lock (_stateLock)
                 {
-                    int take = Math.Min(chunkSize, total - sent);
-                    await SendHttp2DataWithWriteLockAsync(streamId, data.Slice(sent, take).ToArray(), endStream: false, ct)
-                        .ConfigureAwait(false);
-                    sent += take;
-                    onProgress?.Invoke(sent, total);
+                    _finishedFileTransferStreams.Add(streamId);
                 }
-            }
 
-            await SendHttp2DataWithWriteLockAsync(streamId, [], endStream: true, ct).ConfigureAwait(false);
-            await _stream.FlushAsync(ct).ConfigureAwait(false);
+                await _stream.WriteAsync(Http2Codec.SerializeHeaders(streamId), ct).ConfigureAwait(false);
+                byte[] preamble = new XpcMessage(XpcFlags.FileTxStreamRequest | XpcFlags.AlwaysSet, transferId, null).Encode();
+                await SendHttp2DataWithWriteLockAsync(streamId, preamble, endStream: false, ct).ConfigureAwait(false);
+
+                int total = data.Length;
+                onProgress?.Invoke(0, total);
+
+                if (total > 0)
+                {
+                    const int chunkSize = 64 * 1024;
+                    int sent = 0;
+                    while (sent < total)
+                    {
+                        int take = Math.Min(chunkSize, total - sent);
+                        await SendHttp2DataWithWriteLockAsync(streamId, data.Slice(sent, take).ToArray(), endStream: false, ct)
+                            .ConfigureAwait(false);
+                        sent += take;
+                        onProgress?.Invoke(sent, total);
+                    }
+                }
+
+                await SendHttp2DataWithWriteLockAsync(streamId, [], endStream: true, ct).ConfigureAwait(false);
+                await _stream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
         finally
         {
-            _writeLock.Release();
+            _sendLock.Release();
         }
     }
 
@@ -291,18 +332,26 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         uint streamId = (fileIndex + 1) * 2;
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ThrowIfFaulted();
-            await _stream.WriteAsync(Http2Codec.SerializeHeaders(streamId), ct).ConfigureAwait(false);
-            byte[] openWrapper = new XpcMessage(XpcFlags.AlwaysSet | XpcFlags.FileTxStreamResponse, 0, null).Encode();
-            await SendHttp2DataWithWriteLockAsync(streamId, openWrapper, endStream: false, ct).ConfigureAwait(false);
-            await _stream.FlushAsync(ct).ConfigureAwait(false);
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                ThrowIfFaulted();
+                await _stream.WriteAsync(Http2Codec.SerializeHeaders(streamId), ct).ConfigureAwait(false);
+                byte[] openWrapper = new XpcMessage(XpcFlags.AlwaysSet | XpcFlags.FileTxStreamResponse, 0, null).Encode();
+                await SendHttp2DataWithWriteLockAsync(streamId, openWrapper, endStream: false, ct).ConfigureAwait(false);
+                await _stream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
         finally
         {
-            _writeLock.Release();
+            _sendLock.Release();
         }
 
         long got = 0;
@@ -360,15 +409,19 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
             {
                 onReceiveProgress(Math.Min(receivedBytes, expectedBytes.Value), expectedBytes.Value);
             }
-            if (!_partialXpc.TryGetValue(channel, out var buf))
+            lock (_partialLock)
             {
-                buf = new ByteQueue();
-                _partialXpc[channel] = buf;
-            }
-            buf.Append(chunk);
-            if (buf.Count > XpcMessage.MaxBodyBytes + XpcMessage.HeaderSize)
-            {
-                throw new IOException("Incoming XPC message exceeds size limit.");
+                if (!_partialXpc.TryGetValue(channel, out var buf))
+                {
+                    buf = new ByteQueue();
+                    _partialXpc[channel] = buf;
+                }
+                buf.Append(chunk);
+                if (buf.Count > XpcMessage.MaxBodyBytes + XpcMessage.HeaderSize)
+                {
+                    _partialXpc.Remove(channel);
+                    throw new IOException("Incoming XPC message exceeds size limit.");
+                }
             }
         }
     }
@@ -376,20 +429,23 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
     private bool TryDequeueXpcMessage(uint channel, out XpcMessage? message)
     {
         message = null;
-        if (!_partialXpc.TryGetValue(channel, out var buf) || buf.Count == 0)
+        lock (_partialLock)
         {
+            if (!_partialXpc.TryGetValue(channel, out var buf) || buf.Count == 0)
+            {
+                return false;
+            }
+            if (XpcMessage.TryDecode(buf.Span, out message, out int consumed))
+            {
+                buf.Consume(consumed);
+                if (buf.Count == 0)
+                {
+                    _partialXpc.Remove(channel);
+                }
+                return true;
+            }
             return false;
         }
-        if (XpcMessage.TryDecode(buf.Span, out message, out int consumed))
-        {
-            buf.Consume(consumed);
-            if (buf.Count == 0)
-            {
-                _partialXpc.Remove(channel);
-            }
-            return true;
-        }
-        return false;
     }
 
     private async Task<byte[]> ReadRawStreamChunkAsync(uint streamId, CancellationToken ct)
@@ -491,21 +547,24 @@ public sealed class RemoteXpcClient : IAsyncDisposable, IDisposable
         {
             while (offset < payload.Length)
             {
-                int take = Math.Min(MaxFramePayload, payload.Length - offset);
-                bool hasWindow;
+                int take = 0;
                 TaskCompletionSource? winTcs = null;
                 lock (_stateLock)
                 {
                     ThrowIfFaultedLocked();
-                    hasWindow = _connSendWindow >= take && GetStreamSendWindowLocked(streamId) >= take;
-                    if (!hasWindow && Volatile.Read(ref _pumpStarted) != 0)
+                    long available = Math.Min(_connSendWindow, GetStreamSendWindowLocked(streamId));
+                    if (available > 0)
+                    {
+                        take = (int)Math.Min(Math.Min(MaxFramePayload, payload.Length - offset), available);
+                    }
+                    else if (Volatile.Read(ref _pumpStarted) != 0)
                     {
                         winTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                         _windowWaiters.Add(winTcs);
                     }
                 }
 
-                if (!hasWindow)
+                if (take == 0)
                 {
                     await _stream.FlushAsync(ct).ConfigureAwait(false);
                     _writeLock.Release();

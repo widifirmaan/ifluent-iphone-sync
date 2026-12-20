@@ -18,6 +18,7 @@ public sealed class CoreDeviceServiceClient : IAsyncDisposable, IDisposable
     private const string SideChannelStatusKey = "CoreDevice.XPCMessageKey.sideChannelStatus";
 
     private readonly RemoteXpcClient _xpc;
+    private readonly SemaphoreSlim _rpcLock = new(1, 1);
 
     private CoreDeviceServiceClient(RemoteXpcClient xpc)
     {
@@ -70,38 +71,46 @@ public sealed class CoreDeviceServiceClient : IAsyncDisposable, IDisposable
         };
 
         var req = BuildEnvelope(featureIdentifier, XpcObject.Dict(streamInput), actionIdentifier: null, protocolVersion: 2);
-        await _xpc.SendObjectAsync(req, expectReply: true, ct).ConfigureAwait(false);
-
-        while (!ct.IsCancellationRequested)
+        await _rpcLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            var response = await _xpc.ReceiveRootAsync(ct).ConfigureAwait(false);
-            var status = response.Get(SideChannelStatusKey)?.AsDict();
-            if (status is null)
-            {
-                if (response.Get("CoreDevice.error") is { } err)
-                {
-                    throw new CoreDeviceException($"CoreDevice streaming error: {err.AsString() ?? err.Kind.ToString()}");
-                }
-                throw new CoreDeviceException($"Missing '{SideChannelStatusKey}' in streaming response.");
-            }
+            await _xpc.SendObjectAsync(req, expectReply: true, ct).ConfigureAwait(false);
 
-            if (status.TryGetValue("receivedError", out var recErr))
+            while (!ct.IsCancellationRequested)
             {
-                throw new CoreDeviceException($"CoreDevice side-channel error: {recErr.AsString() ?? recErr.Kind.ToString()}");
-            }
-            if (status.ContainsKey("finishStreaming"))
-            {
-                yield break;
-            }
-            if (status.TryGetValue("pushing", out var pushing) &&
-                pushing.AsDict()?.TryGetValue("elements", out var elemVal) == true &&
-                elemVal.AsArray() is { } elements)
-            {
-                foreach (var elem in elements)
+                var response = await _xpc.ReceiveRootAsync(ct).ConfigureAwait(false);
+                var status = response.Get(SideChannelStatusKey)?.AsDict();
+                if (status is null)
                 {
-                    yield return elem;
+                    if (response.Get("CoreDevice.error") is { } err)
+                    {
+                        throw new CoreDeviceException($"CoreDevice streaming error: {err.AsString() ?? err.Kind.ToString()}");
+                    }
+                    throw new CoreDeviceException($"Missing '{SideChannelStatusKey}' in streaming response.");
+                }
+
+                if (status.TryGetValue("receivedError", out var recErr))
+                {
+                    throw new CoreDeviceException($"CoreDevice side-channel error: {recErr.AsString() ?? recErr.Kind.ToString()}");
+                }
+                if (status.ContainsKey("finishStreaming"))
+                {
+                    yield break;
+                }
+                if (status.TryGetValue("pushing", out var pushing) &&
+                    pushing.AsDict()?.TryGetValue("elements", out var elemVal) == true &&
+                    elemVal.AsArray() is { } elements)
+                {
+                    foreach (var elem in elements)
+                    {
+                        yield return elem;
+                    }
                 }
             }
+        }
+        finally
+        {
+            _rpcLock.Release();
         }
     }
 
@@ -111,27 +120,43 @@ public sealed class CoreDeviceServiceClient : IAsyncDisposable, IDisposable
         string? actionIdentifier,
         CancellationToken ct)
     {
-        long protoVer = actionIdentifier is not null ? 2 : 0;
+        // CoreDevice features (appservice launchapplication, etc.) expect protocol version 2.
+        long protoVer = 2;
         var inputObj = input is null ? XpcObject.Dict() : XpcObject.FromPlist(PlistValue.Dict(input));
         var req = BuildEnvelope(featureIdentifier, inputObj, actionIdentifier, protoVer);
 
-        await _xpc.SendObjectAsync(req, expectReply: true, ct).ConfigureAwait(false);
-        var reply = await _xpc.ReceiveAsync(ct: ct).ConfigureAwait(false);
-
-        if (reply.Get("CoreDevice.output") is { } output)
+        // ReplyChannel is an uncorrelated FIFO; serialize request/reply on the shared client.
+        await _rpcLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            return output;
-        }
+            await _xpc.SendObjectAsync(req, expectReply: true, ct).ConfigureAwait(false);
+            var reply = await _xpc.ReceiveAsync(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
 
-        if (reply.Get("CoreDevice.error") is { } err)
+            if (reply.Get("CoreDevice.output") is { } output)
+            {
+                return output;
+            }
+
+            if (reply.Get("CoreDevice.error") is { } err)
+            {
+                string? desc = err.Get("userInfo")?.Get("NSLocalizedDescription")?.AsString()
+                    ?? err.Get("userInfo")?.Get("NSDebugDescription")?.AsString();
+                if (desc is null)
+                {
+                    // Dump the error dict once so an unknown reject format is diagnosable from the log.
+                    desc = err.AsDict() is { } errDict
+                        ? "error dictionary: " + string.Join(", ", errDict.Keys)
+                        : err.AsString() ?? err.Kind.ToString();
+                }
+                throw new CoreDeviceException($"CoreDevice invocation failed: {desc}");
+            }
+
+            throw new CoreDeviceException("Missing CoreDevice.output in reply.");
+        }
+        finally
         {
-            string? desc = err.Get("userInfo")?.Get("NSLocalizedDescription")?.AsString()
-                ?? err.AsString()
-                ?? err.Kind.ToString();
-            throw new CoreDeviceException($"CoreDevice invocation failed: {desc}");
+            _rpcLock.Release();
         }
-
-        throw new CoreDeviceException("Missing CoreDevice.output in reply.");
     }
 
     private static XpcObject BuildEnvelope(

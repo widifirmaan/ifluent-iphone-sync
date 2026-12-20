@@ -179,8 +179,7 @@ public sealed class TailscaleService
                 .ThenBy(p => p.HostName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            bool loggedIn = string.Equals(state, "Running", StringComparison.OrdinalIgnoreCase) ||
-                            (!string.IsNullOrEmpty(selfIpv4) && !string.Equals(state, "NeedsLogin", StringComparison.OrdinalIgnoreCase));
+            bool loggedIn = string.Equals(state, "Running", StringComparison.OrdinalIgnoreCase);
 
             string summary = loggedIn
                 ? $"Connected ({accountLabel ?? tailnet ?? "Signed in"}) • PC IP: {selfIpv4 ?? "none"}"
@@ -264,7 +263,7 @@ public sealed class TailscaleService
                     onStatusLine?.Invoke("Opening Tailscale login page in your browser...");
                     try
                     {
-                        Process.Start(new ProcessStartInfo(authUrl) { UseShellExecute = true });
+                        using var browserProc = Process.Start(new ProcessStartInfo(authUrl) { UseShellExecute = true });
                     }
                     catch
                     {
@@ -283,7 +282,7 @@ public sealed class TailscaleService
         }
         catch (OperationCanceledException)
         {
-            try { if (!proc.HasExited) proc.Kill(true); } catch { }
+            await KillAndDrainAsync(proc, outTask, errTask).ConfigureAwait(false);
             throw;
         }
 
@@ -388,7 +387,7 @@ public sealed class TailscaleService
             }
             await Task.Delay(500, ct).ConfigureAwait(false);
         }
-        return FindTailscaleCliPath();
+        return null;
     }
 
     /// <summary>
@@ -587,10 +586,24 @@ public sealed class TailscaleService
             await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
             return (proc.ExitCode, await outTask.ConfigureAwait(false), await errTask.ConfigureAwait(false));
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             try { if (!proc.HasExited) proc.Kill(true); } catch { }
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            await KillAndDrainAsync(proc, [outTask, errTask]).ConfigureAwait(false);
             return (-1, string.Empty, "Timed out");
+        }
+    }
+
+    private static async Task KillAndDrainAsync(Process proc, params Task[] readers)
+    {
+        try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+        foreach (Task reader in readers)
+        {
+            try { await reader.ConfigureAwait(false); } catch { }
         }
     }
 }

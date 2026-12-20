@@ -39,10 +39,8 @@ public sealed class HidController : IAsyncDisposable
     public const byte StateContact = 0xC2;
     public const byte StateRelease = 0x02;
 
-    public const int DefaultDimSteps = 16;
-    public const int DefaultUndimSteps = 4;
-    public const int DefaultSpeakerMuteSteps = 16;
-    public const int DefaultSpeakerRestoreSteps = 6;
+    public const int DefaultDimSteps = 6;
+    public const int DefaultUndimSteps = 8;
     public const int LockHoldDurationMs = 70;
     public const int PostUndimSettleMs = 80;
     public const int LockDebounceMs = 600;
@@ -92,6 +90,7 @@ public sealed class HidController : IAsyncDisposable
 
     private readonly IphoneSession? _session;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly SemaphoreSlim _touchLock = new(1, 1);
     private readonly HashSet<byte> _pressedKeyboardUsages = new();
     private readonly long _authReadyTickMs;
     private RemoteXpcClient _indigoXpc;
@@ -102,7 +101,6 @@ public sealed class HidController : IAsyncDisposable
     private bool _universalConsumerUnavailable;
     private bool _unlockAttemptedThisSession;
     private readonly AtomicStateFlag _screenDimFlag = new();
-    private readonly AtomicStateFlag _speakerMuteFlag = new();
     private volatile bool _isLockedByController;
     private volatile bool _disposed;
     private long _lastLockSentTickMs;
@@ -127,7 +125,6 @@ public sealed class HidController : IAsyncDisposable
     }
 
     public bool IsScreenDimmed => Volatile.Read(ref _screenDimFlag.State) != 0;
-    public bool IsSpeakerMutedForForward => Volatile.Read(ref _speakerMuteFlag.State) != 0;
     public bool IsLockedByController => _isLockedByController;
 
     public void ClearLockState() => _isLockedByController = false;
@@ -235,6 +232,7 @@ public sealed class HidController : IAsyncDisposable
     private static readonly long TimestampOrigin = Stopwatch.GetTimestamp();
     private long _touchDownStopwatchTicks;
     private ulong _touchDownMachTicks;
+    private ulong _lastTouchMachTicks;
 
     // HID report timestamps must use the phone's Mach absolute timebase (24 MHz ticks).
     // A wrong unit makes iOS scale every press duration: a normal tap becomes a long press.
@@ -245,48 +243,76 @@ public sealed class HidController : IAsyncDisposable
         return ticks & ((1UL << 48) - 1);
     }
 
+    // A touch shorter than this is reported as a 40 ms contact so iOS classifies it as a tap
+    // instead of a long press (UILongPressGestureRecognizer starts around 0.5 s).
+    internal const long TapShortenThresholdMs = 420;
+    internal const ulong TapReportedDurationTicks = 960000UL; // 40 ms @ 24 MHz
+
+    internal static ulong ComputeReleaseTimestamp(ulong touchDownMach, ulong lastTouchMach, long elapsedMs, ulong nowMach)
+    {
+        if (elapsedMs >= 0 && elapsedMs < TapShortenThresholdMs)
+        {
+            const ulong mask = (1UL << 48) - 1;
+            ulong shortened = (touchDownMach + TapReportedDurationTicks) & mask;
+            // Wrap-aware signed diff: if the shortened release would precede the last sent sample,
+            // reuse that sample so iOS never sees a backwards timestamp (which it treats as held).
+            long diff = (long)((lastTouchMach - shortened) & mask);
+            if (diff > 0 && diff < (1L << 47))
+            {
+                // Keep the release strictly after the last move sample so iOS never sees a
+                // backwards/zero-dt lift (treats contact as still held -> ghost scroll/drag).
+                return (lastTouchMach + 24_000UL) & mask; // +1 ms @ 24 MHz
+            }
+            return shortened & mask;
+        }
+        return nowMach & ((1UL << 48) - 1);
+    }
+
     public async Task SendTouchAsync(bool touching, ushort x, ushort y, CancellationToken ct = default, bool isMove = false)
     {
-        if (touching)
+        await _touchLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            _isLockedByController = false;
-        }
-        byte state = touching ? StateContact : StateRelease;
-        ulong ts;
-        if (touching)
-        {
-            ulong nowMach = GetMonotonicMachTicks48();
-            if (_touchDownStopwatchTicks == 0 || !isMove)
+            if (touching)
             {
-                _touchDownStopwatchTicks = Stopwatch.GetTimestamp();
-                _touchDownMachTicks = nowMach;
+                _isLockedByController = false;
             }
-            ts = nowMach;
-        }
-        else
-        {
-            if (_touchDownStopwatchTicks != 0)
+            byte state = touching ? StateContact : StateRelease;
+            ulong ts;
+            if (touching)
             {
-                long elapsedMs = (long)((Stopwatch.GetTimestamp() - _touchDownStopwatchTicks) * 1000.0 / Stopwatch.Frequency);
-                if (elapsedMs >= 0 && elapsedMs < 300)
+                ulong nowMach = GetMonotonicMachTicks48();
+                if (_touchDownStopwatchTicks == 0 || !isMove)
                 {
-                    ts = _touchDownMachTicks + 960000UL;
+                    _touchDownStopwatchTicks = Stopwatch.GetTimestamp();
+                    _touchDownMachTicks = nowMach;
+                }
+                ts = nowMach;
+                _lastTouchMachTicks = ts;
+            }
+            else
+            {
+                if (_touchDownStopwatchTicks != 0)
+                {
+                    long elapsedMs = (long)((Stopwatch.GetTimestamp() - _touchDownStopwatchTicks) * 1000.0 / Stopwatch.Frequency);
+                    ts = ComputeReleaseTimestamp(_touchDownMachTicks, _lastTouchMachTicks, elapsedMs, GetMonotonicMachTicks48());
                 }
                 else
                 {
                     ts = GetMonotonicMachTicks48();
                 }
+                _touchDownStopwatchTicks = 0;
+                _lastTouchMachTicks = ts;
             }
-            else
-            {
-                ts = GetMonotonicMachTicks48();
-            }
-            _touchDownStopwatchTicks = 0;
-        }
-        byte[] report = BuildTouchscreenReport(state, x, y, ts);
-        var msg = BuildUniversalSendXpc(report, MainTouchscreenServiceId);
+            byte[] report = BuildTouchscreenReport(state, x, y, ts);
+            var msg = BuildUniversalSendXpc(report, MainTouchscreenServiceId);
 
-        await SendChannelWithAutoHealAsync(isUniversal: true, msg, ct).ConfigureAwait(false);
+            await SendChannelWithAutoHealAsync(isUniversal: true, msg, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _touchLock.Release();
+        }
     }
 
     public async Task SwipeAsync(ushort x1, ushort y1, ushort x2, ushort y2, int steps = 10, int stepDelayMs = 12, CancellationToken ct = default, int pauseBeforeReleaseMs = 0)
@@ -365,7 +391,6 @@ public sealed class HidController : IAsyncDisposable
         else if (button == IndigoButtonKind.PowerLock)
         {
             holdMs = Math.Clamp(holdMs, 60, 85);
-            _isLockedByController = !_isLockedByController;
         }
 
         try
@@ -376,14 +401,30 @@ public sealed class HidController : IAsyncDisposable
         {
             await SendConsumerUniversalHidAsync((ushort)usage, isDown: true, ct).ConfigureAwait(false);
         }
-        if (holdMs > 0) await Task.Delay(holdMs, ct).ConfigureAwait(false);
         try
         {
-            await SendConsumerButtonStateAsync(page, usage, HidButtonState.Up, ct).ConfigureAwait(false);
+            if (holdMs > 0) await Task.Delay(holdMs, ct).ConfigureAwait(false);
         }
-        catch when (page == 0x0CUL)
+        finally
         {
-            await SendConsumerUniversalHidAsync((ushort)usage, isDown: false, ct).ConfigureAwait(false);
+            // Always release the button, even when cancelled during the hold delay, so the
+            // iPhone never sees a stuck Power/Volume/Brightness button.
+            try
+            {
+                await SendConsumerButtonStateAsync(page, usage, HidButtonState.Up, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch when (page == 0x0CUL)
+            {
+                try { await SendConsumerUniversalHidAsync((ushort)usage, isDown: false, CancellationToken.None).ConfigureAwait(false); } catch { }
+            }
+            catch
+            {
+            }
+        }
+
+        if (button == IndigoButtonKind.PowerLock)
+        {
+            _isLockedByController = !_isLockedByController;
         }
     }
 
@@ -406,9 +447,22 @@ public sealed class HidController : IAsyncDisposable
             if (usage != 0) codes.Add((0x0CUL, usage));
         }
         if (codes.Count == 0) return;
-        foreach (var c in codes) await SendIndigoButtonAsync(c.Page, c.Usage, HidButtonState.Down, ct).ConfigureAwait(false);
-        if (holdMs > 0) await Task.Delay(holdMs, ct).ConfigureAwait(false);
-        for (int i = codes.Count - 1; i >= 0; i--) await SendIndigoButtonAsync(codes[i].Page, codes[i].Usage, HidButtonState.Up, ct).ConfigureAwait(false);
+        int pressed = 0;
+        try
+        {
+            for (; pressed < codes.Count; pressed++)
+            {
+                await SendIndigoButtonAsync(codes[pressed].Page, codes[pressed].Usage, HidButtonState.Down, ct).ConfigureAwait(false);
+            }
+            if (holdMs > 0) await Task.Delay(holdMs, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            for (int i = pressed - 1; i >= 0; i--)
+            {
+                try { await SendIndigoButtonAsync(codes[i].Page, codes[i].Usage, HidButtonState.Up, CancellationToken.None).ConfigureAwait(false); } catch { }
+            }
+        }
     }
 
     /// <summary>
@@ -442,17 +496,34 @@ public sealed class HidController : IAsyncDisposable
             }
 
             int clampedHold = Math.Clamp(holdMs, 60, 85);
+            bool sentIndigo = false;
             try
             {
                 await SendIndigoButtonAsync(0x0CUL, 0x0030UL, HidButtonState.Down, ct).ConfigureAwait(false);
-                if (clampedHold > 0) await Task.Delay(clampedHold, ct).ConfigureAwait(false);
-                await SendIndigoButtonAsync(0x0CUL, 0x0030UL, HidButtonState.Up, ct).ConfigureAwait(false);
+                sentIndigo = true;
             }
-            catch
+            catch when (!ct.IsCancellationRequested)
+            {
+            }
+            if (!sentIndigo)
             {
                 await SendConsumerUniversalHidAsync(0x0030, isDown: true, ct).ConfigureAwait(false);
+            }
+            try
+            {
                 if (clampedHold > 0) await Task.Delay(clampedHold, ct).ConfigureAwait(false);
-                await SendConsumerUniversalHidAsync(0x0030, isDown: false, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Always lift the Power button, even on cancellation, so it never sticks.
+                if (sentIndigo)
+                {
+                    try { await SendIndigoButtonAsync(0x0CUL, 0x0030UL, HidButtonState.Up, CancellationToken.None).ConfigureAwait(false); } catch { }
+                }
+                else
+                {
+                    try { await SendConsumerUniversalHidAsync(0x0030, isDown: false, CancellationToken.None).ConfigureAwait(false); } catch { }
+                }
             }
 
             _isLockedByController = true;
@@ -530,46 +601,6 @@ public sealed class HidController : IAsyncDisposable
             force: force,
             ct: ct);
 
-    /// <summary>
-    /// Drops the iPhone physical speaker volume via Consumer HID Volume Down (0x0C / 0x00EA)
-    /// so pre-fader CoreDevice audio forwarding to PC does not double-play from the phone speaker.
-    /// </summary>
-    public Task<bool> MuteIphoneSpeakerForForwardAsync(
-        int steps = DefaultSpeakerMuteSteps,
-        bool force = false,
-        int holdMs = 15,
-        int pauseMs = 10,
-        CancellationToken ct = default) =>
-        RunIdempotentConsumerSequenceAsync(
-            _speakerMuteFlag,
-            enable: true,
-            button: IndigoButtonKind.VolumeDown,
-            steps: Math.Clamp(steps, 1, 20),
-            holdMs: holdMs,
-            pauseMs: pauseMs,
-            force: force,
-            ct: ct);
-
-    /// <summary>
-    /// Restores audible iPhone physical speaker volume via Consumer HID Volume Up (0x0C / 0x00E9)
-    /// when audio forwarding stops or disconnects.
-    /// </summary>
-    public Task<bool> RestoreIphoneSpeakerAfterForwardAsync(
-        int steps = DefaultSpeakerRestoreSteps,
-        bool force = false,
-        int holdMs = 15,
-        int pauseMs = 10,
-        CancellationToken ct = default) =>
-        RunIdempotentConsumerSequenceAsync(
-            _speakerMuteFlag,
-            enable: false,
-            button: IndigoButtonKind.VolumeUp,
-            steps: Math.Clamp(steps, 1, 16),
-            holdMs: holdMs,
-            pauseMs: pauseMs,
-            force: force,
-            ct: ct);
-
     private async Task<bool> RunIdempotentConsumerSequenceAsync(
         AtomicStateFlag flag,
         bool enable,
@@ -607,9 +638,11 @@ public sealed class HidController : IAsyncDisposable
         }
         catch
         {
-            if (enable && sentSteps == 0)
+            // Any partial/failed sequence leaves the phone state uncertain; revert so the next
+            // call retries instead of believing the target (dimmed/muted) was reached.
+            if (sentSteps < steps)
             {
-                Volatile.Write(ref flag.State, 0);
+                Volatile.Write(ref flag.State, expected);
             }
             throw;
         }
@@ -1042,18 +1075,57 @@ public sealed class HidController : IAsyncDisposable
         {
             return;
         }
-        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+        try { await _sendLock.WaitAsync(ct).ConfigureAwait(false); }
+        catch (ObjectDisposedException) { return; }
         try
         {
             if (!_universalKeyboardUnavailable)
             {
                 await EnsureKeyboardSurfaceLockedAsync(ct).ConfigureAwait(false);
-                try { await TrySendUniversalKeyboardReportLockedAsync(_pressedKeyboardUsages, ct).ConfigureAwait(false); } catch { }
+                // Send a harmless key press/release so iOS treats this as a hardware keyboard
+                // and hides the on-screen keyboard. Preserve any currently held keys in both reports.
+                try
+                {
+                    var held = new HashSet<byte>(_pressedKeyboardUsages);
+                    held.Add(0xE5);
+                    await TrySendUniversalKeyboardReportLockedAsync(held, ct).ConfigureAwait(false);
+                    await Task.Delay(50, ct).ConfigureAwait(false);
+                    await TrySendUniversalKeyboardReportLockedAsync(_pressedKeyboardUsages, ct).ConfigureAwait(false);
+                }
+                catch { }
             }
         }
         finally
         {
-            _sendLock.Release();
+            try { _sendLock.Release(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    /// <summary>
+    /// Re-sends an empty hardware-keyboard report. iOS drops the "external keyboard attached"
+    /// state after a period without reports and then shows the on-screen keyboard again, so the
+    /// caller pulses this while mirroring is live.
+    /// </summary>
+    public async Task PulseKeyboardPresenceAsync(CancellationToken ct = default)
+    {
+        if (_disposed || _universalKeyboardUnavailable)
+        {
+            return;
+        }
+        try { await _sendLock.WaitAsync(ct).ConfigureAwait(false); }
+        catch (ObjectDisposedException) { return; }
+        try
+        {
+            if (!_universalKeyboardUnavailable)
+            {
+                // Re-send the currently held keys, not an empty report: a pulse between Down and
+                // Up would otherwise release a held digit/modifier mid-sequence.
+                await TrySendUniversalKeyboardReportLockedAsync(_pressedKeyboardUsages, ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            try { _sendLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -1071,6 +1143,10 @@ public sealed class HidController : IAsyncDisposable
         await WaitAuthSettleAsync(ct).ConfigureAwait(false);
         try
         {
+            if (_universalXpc.IsFaulted && _session is not null)
+            {
+                await ReopenUniversalLockedAsync(ct).ConfigureAwait(false);
+            }
             var req = BuildCreateVirtualHidServiceXpc(
                 usagePage: 1,
                 usage: 6,
@@ -1082,15 +1158,21 @@ public sealed class HidController : IAsyncDisposable
                 serviceId: DefaultKeyboardServiceId);
 
             await _universalXpc.SendObjectAsync(req, expectReply: true, ct).ConfigureAwait(false);
-            var reply = await _universalXpc.ReceiveAsync(TimeSpan.FromMilliseconds(2200), ct).ConfigureAwait(false);
+            var reply = await _universalXpc.ReceiveAsync(TimeSpan.FromMilliseconds(4000), ct).ConfigureAwait(false);
             ulong assigned = reply.Get("serviceID")?.AsUInt64() ?? DefaultKeyboardServiceId;
             await Task.Delay(KeyboardAttachSettleMs, ct).ConfigureAwait(false);
             _keyboardServiceId = assigned;
             return assigned;
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested && ex is EndOfStreamException or IOException or TimeoutException or OperationCanceledException)
+        catch (Exception ex) when (!ct.IsCancellationRequested && (ex is EndOfStreamException or IOException))
         {
             _universalKeyboardUnavailable = true;
+            return null;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && (ex is TimeoutException or OperationCanceledException))
+        {
+            // Internal ReceiveAsync timeout (not caller cancellation): the XPC client is faulted
+            // and will be reopened on the next attempt; do not permanently disable the keyboard.
             return null;
         }
     }
@@ -1109,6 +1191,10 @@ public sealed class HidController : IAsyncDisposable
         await WaitAuthSettleAsync(ct).ConfigureAwait(false);
         try
         {
+            if (_universalXpc.IsFaulted && _session is not null)
+            {
+                await ReopenUniversalLockedAsync(ct).ConfigureAwait(false);
+            }
             var req = BuildCreateVirtualHidServiceXpc(
                 usagePage: 0x0C,
                 usage: 0x01,
@@ -1120,15 +1206,21 @@ public sealed class HidController : IAsyncDisposable
                 serviceId: DefaultConsumerServiceId);
 
             await _universalXpc.SendObjectAsync(req, expectReply: true, ct).ConfigureAwait(false);
-            var reply = await _universalXpc.ReceiveAsync(TimeSpan.FromMilliseconds(1500), ct).ConfigureAwait(false);
+            var reply = await _universalXpc.ReceiveAsync(TimeSpan.FromMilliseconds(3000), ct).ConfigureAwait(false);
             ulong assigned = reply.Get("serviceID")?.AsUInt64() ?? DefaultConsumerServiceId;
             await Task.Delay(ConsumerAttachSettleMs, ct).ConfigureAwait(false);
             _consumerServiceId = assigned;
             return assigned;
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested && ex is EndOfStreamException or IOException or TimeoutException or OperationCanceledException)
+        catch (Exception ex) when (!ct.IsCancellationRequested && (ex is EndOfStreamException or IOException))
         {
             _universalConsumerUnavailable = true;
+            return null;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && (ex is TimeoutException or OperationCanceledException))
+        {
+            // Internal ReceiveAsync timeout (not caller cancellation): the XPC client is faulted
+            // and will be reopened on the next attempt; do not permanently disable the consumer control.
             return null;
         }
     }
@@ -1266,6 +1358,8 @@ public sealed class HidController : IAsyncDisposable
         RemoteXpcClient old = _universalXpc;
         _keyboardServiceId = null;
         _consumerServiceId = null;
+        _universalKeyboardUnavailable = false;
+        _universalConsumerUnavailable = false;
         Stream? freshStream = await _session.OpenServiceStreamAsync(UniversalHidRsdServiceName, ct).ConfigureAwait(false);
         RemoteXpcClient? fresh = null;
         try
@@ -1363,15 +1457,27 @@ public sealed class HidController : IAsyncDisposable
             return;
         }
         _disposed = true;
+        // Wait for in-flight sends to finish before disposing the XPC clients, so concurrent
+        // senders see a clean completion instead of ObjectDisposedException mid-write.
+        bool sendLockTaken = false;
+        bool touchLockTaken = false;
+        // Lock order matches SendTouchAsync (touchLock -> sendLock) to avoid deadlock.
+        try { touchLockTaken = await _touchLock.WaitAsync(TimeSpan.FromMilliseconds(300)).ConfigureAwait(false); } catch { }
+        try { sendLockTaken = await _sendLock.WaitAsync(TimeSpan.FromMilliseconds(800)).ConfigureAwait(false); } catch { }
         await _indigoXpc.DisposeAsync().ConfigureAwait(false);
         await _universalXpc.DisposeAsync().ConfigureAwait(false);
-        bool acquired = false;
-        try { acquired = await _sendLock.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); } catch { }
-        if (acquired)
+        if (touchLockTaken)
+        {
+            _touchLock.Release();
+        }
+        if (sendLockTaken)
         {
             _sendLock.Release();
             _sendLock.Dispose();
         }
+        // Dispose the touch lock too: without it a later DisposeAsync-style teardown leaks a
+        // SemaphoreSlim wait handle. It is released above before disposal, so no waiter survives.
+        _touchLock.Dispose();
     }
 }
 
@@ -1388,7 +1494,8 @@ public readonly record struct ScrollStepCommand(
     ScrollActionKind Kind,
     double AnchorX,
     double FromY,
-    double ToY);
+    double ToY,
+    bool Horizontal = false);
 
 /// <summary>
 /// Converts high-frequency Windows Precision Trackpad deltas and discrete mouse-wheel notches
@@ -1396,14 +1503,19 @@ public readonly record struct ScrollStepCommand(
 /// </summary>
 public sealed class TrackpadScrollPlanner
 {
-    public const double RunwayMinY = 0.18;
-    public const double RunwayMaxY = 0.84;
+    // Wider drag runway so long flings need fewer finger-lifts.
+    public const double RunwayMinY = 0.10;
+    public const double RunwayMaxY = 0.90;
     public const double RunwayAnchorY = 0.50;
-    public const double ScrollDistancePerNotch = 0.085;
+    // Trackpad wheel notch -> pixels; tuned so a typical 3-line notch moves roughly a list row.
+    public const double ScrollDistancePerNotch = 0.075;
+    // Slow, native-like pacing: one screen height takes ~45 ticks, and bursts cannot stack into
+    // an accelerated "fast scroll".
     public const double MaxNormalizedStepPerTick = 0.022;
-    public const double MaxPendingNotches = 3.0;
+    public const double MaxPendingNotches = 1.5;
     public const int StartDeadzoneDelta = 6;
-    public const long IdleReleaseMs = 100;
+    // Release after this idle gap; the planner emits a zero-velocity brake so no fling follows.
+    public const long IdleReleaseMs = 110;
 
     private bool _active;
     private double _anchorX = 0.50;

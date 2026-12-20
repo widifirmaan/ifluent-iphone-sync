@@ -346,7 +346,15 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
                     try { await cdpStream.DisposeAsync().ConfigureAwait(false); } catch { }
                     throw;
                 }
-                stack = new UserspaceIpv6TunnelStack(cdTunnel);
+                try
+                {
+                    stack = new UserspaceIpv6TunnelStack(cdTunnel);
+                }
+                catch
+                {
+                    try { await cdTunnel.DisposeAsync().ConfigureAwait(false); } catch { }
+                    throw;
+                }
 
                 onProgress?.Invoke(88, "Performing RemoteXPC RSD handshake...");
                 await using var rsdStream = await stack.OpenTcpStreamAsync(cdTunnel.Info.ServerRsdPort, ct).ConfigureAwait(false);
@@ -386,7 +394,7 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
                     if (stored is null || (!stored.NoPin && string.IsNullOrEmpty(stored.Pin)))
                     {
                         SetPhase(ConnectionPhase.WaitingForPinSetup, "Enter iPhone passcode for Wi-Fi auto-unlock...");
-                        var (pin, noPin) = await requestPinSetupAsync(udid, devName).ConfigureAwait(false);
+                        var (pin, noPin) = await requestPinSetupAsync(udid, devName).WaitAsync(ct).ConfigureAwait(false);
                         _vault.SaveDevicePin(udid, pin, noPin);
                     }
                 }
@@ -430,7 +438,11 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
             await lockdown.StartSessionAsync(pairRecord, ct).ConfigureAwait(false);
             return (lockStream, lockdown, pairRecord);
         }
-        catch (Exception ex) when (canRepairCache && ex is not OperationCanceledException)
+        catch (Exception ex) when (canRepairCache && ex is LockdownException lx &&
+                                   lx.ErrorKey is not null &&
+                                   (lx.ErrorKey.Contains("Pair", StringComparison.OrdinalIgnoreCase) ||
+                                    lx.ErrorKey.Contains("HostID", StringComparison.OrdinalIgnoreCase)) &&
+                                   !lx.IsPairingDialogPending)
         {
             try { lockdown?.Dispose(); } catch { }
             if (lockStream is not null)
@@ -631,7 +643,15 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
                 try { await tlsStream.DisposeAsync().ConfigureAwait(false); } catch { }
                 throw;
             }
-            stack = new UserspaceIpv6TunnelStack(cdTunnel);
+            try
+            {
+                stack = new UserspaceIpv6TunnelStack(cdTunnel);
+            }
+            catch
+            {
+                try { await cdTunnel.DisposeAsync().ConfigureAwait(false); } catch { }
+                throw;
+            }
 
             onProgress?.Invoke(82, "Performing Wireless RemoteXPC RSD handshake...");
             await using var rsdStream = await stack.OpenTcpStreamAsync(cdTunnel.Info.ServerRsdPort, ct).ConfigureAwait(false);
@@ -680,7 +700,7 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
         CancellationToken ct)
     {
         onProgress?.Invoke(15, "Searching via Wi-Fi Lokal (mDNS)...");
-        using var lanWinCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var lanWinCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         bool hintOnSameSubnet = lanHintIp is not null && IsOnActiveLocalSubnet(lanHintIp);
         Task<MdnsDiscoveredEndpoint?> mdnsTask = RunMdnsLanProbeAsync(lanHintIp, altIrk, lanWinCts.Token);
@@ -688,25 +708,44 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable, IDisposable
             ? RunDirectLanHintProbeAsync(lanHintIp!, record, lanWinCts.Token)
             : Task.FromResult<MdnsDiscoveredEndpoint?>(null);
 
-        var pending = new List<Task<MdnsDiscoveredEndpoint?>> { mdnsTask };
-        if (hintOnSameSubnet)
+        try
         {
-            pending.Add(directHintTask);
-        }
-
-        while (pending.Count > 0)
-        {
-            Task<MdnsDiscoveredEndpoint?> done = await Task.WhenAny(pending).ConfigureAwait(false);
-            pending.Remove(done);
-            MdnsDiscoveredEndpoint? found = await done.ConfigureAwait(false);
-            if (found is not null)
+            var pending = new List<Task<MdnsDiscoveredEndpoint?>> { mdnsTask };
+            if (hintOnSameSubnet)
             {
-                lanWinCts.Cancel();
-                return found;
+                pending.Add(directHintTask);
             }
-        }
 
-        return null;
+            while (pending.Count > 0)
+            {
+                Task<MdnsDiscoveredEndpoint?> done = await Task.WhenAny(pending).ConfigureAwait(false);
+                pending.Remove(done);
+                MdnsDiscoveredEndpoint? found = await done.ConfigureAwait(false);
+                if (found is not null)
+                {
+                    return found;
+                }
+            }
+
+            return null;
+        }
+        finally
+        {
+            lanWinCts.Cancel();
+            _ = DisposeAfterTasksAsync(lanWinCts, mdnsTask, directHintTask);
+        }
+    }
+
+    private static async Task DisposeAfterTasksAsync(CancellationTokenSource cts, params Task[] tasks)
+    {
+        try
+        {
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        cts.Dispose();
     }
 
     private static async Task<MdnsDiscoveredEndpoint?> RunMdnsLanProbeAsync(

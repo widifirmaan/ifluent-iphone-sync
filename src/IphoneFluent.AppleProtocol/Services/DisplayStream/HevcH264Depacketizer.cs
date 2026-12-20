@@ -37,9 +37,19 @@ public sealed class HevcRtpDepacketizer
     private const byte NalIrapHigh = 23;
     private const byte NalVclHigh = 31;
     private const int MaxReorderBuffer = 128;
+    // A missing packet blocks the reorder head; on a weak link a lost frame-boundary packet
+    // would otherwise stall the stream until MaxReorderBuffer packets (~seconds) pile up.
+    private const long ReorderStallMs = 120;
+    // A 4K HEVC keyframe AU can legitimately reach several MB; this caps a hostile or broken
+    // sender at 16 MB instead of growing the buffer until the process dies.
+    private const int MaxAuBytes = 16 * 1024 * 1024;
+    private const int MaxFuBytes = 4 * 1024 * 1024;
     private static readonly byte[] AnnexBStartCode = [0x00, 0x00, 0x00, 0x01];
 
-    private readonly SortedDictionary<ushort, (uint Ts, byte[] Payload, bool Marker)> _reorder = new(RtpSeqComparer.Instance);
+    // Plain dictionary + explicit lowest-in-window lookup. A SortedDictionary keyed by the raw
+    // 16-bit sequence cannot be compared transitively across the wrap point, which silently
+    // corrupts the tree and drops packets around every 65536-packet boundary.
+    private readonly Dictionary<ushort, (uint Ts, byte[] Payload, bool Marker)> _reorder = new();
     private ushort? _nextSeq;
     private uint? _currentAuTs;
     private readonly List<byte> _fuBuf = new(8192);
@@ -47,7 +57,9 @@ public sealed class HevcRtpDepacketizer
     private readonly List<byte> _auBuf = new(65536);
     private bool _auIsKeyframe;
     private bool _paramsEmittedSinceIrap;
+    private bool _pktLossDetected;
     private bool _lossDetected;
+    private long _reorderSinceMs;
 
     public byte[]? Vps { get; private set; }
     public byte[]? Sps { get; private set; }
@@ -63,8 +75,9 @@ public sealed class HevcRtpDepacketizer
     /// </summary>
     public bool TakeLossDetected()
     {
-        bool lost = _lossDetected;
+        bool lost = _lossDetected || _pktLossDetected;
         _lossDetected = false;
+        _pktLossDetected = false;
         return lost;
     }
 
@@ -103,22 +116,54 @@ public sealed class HevcRtpDepacketizer
         }
 
         _reorder[packet.SequenceNumber] = (packet.Timestamp, packet.Payload.ToArray(), packet.Marker);
+        if (_reorder.Count == 1) _reorderSinceMs = Environment.TickCount64;
         if (!_nextSeq.HasValue)
         {
-            _nextSeq = _reorder.Keys.First();
+            _nextSeq = packet.SequenceNumber;
         }
         DrainInOrder(emitted);
 
-        if (_reorder.Count > MaxReorderBuffer)
+        if (_reorder.Count > MaxReorderBuffer ||
+            (_reorder.Count > 0 && Environment.TickCount64 - _reorderSinceMs >= ReorderStallMs))
         {
             _lossDetected = true;
+            _pktLossDetected = true;
             DropCurrentAu();
-            ushort lowest = _reorder.Keys.First();
-            _nextSeq = lowest;
-            DrainInOrder(emitted);
+            if (LowestSeq() is { } lowest)
+            {
+                _nextSeq = lowest;
+                DrainInOrder(emitted);
+            }
+            _reorderSinceMs = _reorder.Count > 0 ? Environment.TickCount64 : 0;
+        }
+        else if (_reorder.Count == 0)
+        {
+            _reorderSinceMs = 0;
         }
 
         return emitted;
+    }
+
+    /// <summary>Lowest buffered sequence number, measured relative to the current window start.</summary>
+    private ushort? LowestSeq()
+    {
+        if (_reorder.Count == 0)
+        {
+            return null;
+        }
+        ushort reference = _nextSeq ?? _reorder.Keys.First();
+        ushort best = reference;
+        uint bestDelta = uint.MaxValue;
+        foreach (ushort key in _reorder.Keys)
+        {
+            uint delta = unchecked((ushort)(key - reference));
+            if (delta < bestDelta)
+            {
+                bestDelta = delta;
+                best = key;
+            }
+        }
+        return best;
     }
 
     private void DropCurrentAu()
@@ -164,6 +209,9 @@ public sealed class HevcRtpDepacketizer
             Trim));
         _auBuf.Clear();
         _auIsKeyframe = false;
+        // A fragmented NAL left unfinished belongs to the flushed AU; keeping it would prepend
+        // stale bytes to the next fragment and corrupt that NAL.
+        ResetFu();
     }
 
     private void ProcessPayload(byte[] payload)
@@ -179,7 +227,14 @@ public sealed class HevcRtpDepacketizer
                 {
                     int size = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(off, 2));
                     off += 2;
-                    if (off + size > payload.Length) break;
+                    if (off + size > payload.Length)
+                    {
+                        // Truncated aggregation packet: the remaining NALs are gone, so the AU is
+                        // incomplete and must be discarded rather than decoded as garbage.
+                        _lossDetected = true;
+                        DropCurrentAu();
+                        return;
+                    }
                     EmitNal(payload.AsSpan(off, size));
                     off += size;
                 }
@@ -204,6 +259,12 @@ public sealed class HevcRtpDepacketizer
                 }
                 else if (_fuActive)
                 {
+                    if (_fuBuf.Count + payload.Length - 3 > MaxFuBytes)
+                    {
+                        _lossDetected = true;
+                        ResetFu();
+                        return;
+                    }
                     _fuBuf.AddRange(payload.AsSpan(3));
                 }
                 else
@@ -274,6 +335,13 @@ public sealed class HevcRtpDepacketizer
 
     private void WriteAnnexB(ReadOnlySpan<byte> nal)
     {
+        if (_auBuf.Count + nal.Length + AnnexBStartCode.Length > MaxAuBytes)
+        {
+            // Runaway AU: drop it and ask for a keyframe instead of buffering without bound.
+            _lossDetected = true;
+            DropCurrentAu();
+            return;
+        }
         _auBuf.AddRange(AnnexBStartCode);
         _auBuf.AddRange(nal);
     }
@@ -374,16 +442,6 @@ public sealed class HevcRtpDepacketizer
             zeros = b == 0 ? zeros + 1 : 0;
         }
         return [.. rbsp];
-    }
-
-    private sealed class RtpSeqComparer : IComparer<ushort>
-    {
-        public static readonly RtpSeqComparer Instance = new();
-        public int Compare(ushort x, ushort y)
-        {
-            if (x == y) return 0;
-            return IsSeqBefore(x, y) ? -1 : 1;
-        }
     }
 
     private ref struct BitReader

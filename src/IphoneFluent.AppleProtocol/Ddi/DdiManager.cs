@@ -124,7 +124,7 @@ public static class DdiManager
         {
             string file = files[i];
             string dest = Path.Combine(targetDir, file);
-            if (File.Exists(dest) && new FileInfo(dest).Length > 0)
+            if (IsValidDdiFile(file, dest))
             {
                 continue;
             }

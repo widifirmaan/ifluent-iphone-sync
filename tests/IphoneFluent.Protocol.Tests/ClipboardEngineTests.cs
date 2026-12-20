@@ -173,6 +173,19 @@ public sealed class ClipboardEngineTests : IDisposable
         Assert.Equal(".pdf", PasteboardUtis.DetectExtensionFromMagicBytes("%PDF-1.7\n"u8));
         Assert.Equal(".zip", PasteboardUtis.DetectExtensionFromMagicBytes([0x50, 0x4B, 0x03, 0x04]));
         Assert.Equal(".7z", PasteboardUtis.DetectExtensionFromMagicBytes([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]));
+
+        // Unsupported PC file extensions zip into a readable archive with the original entry name.
+        byte[] original = Encoding.UTF8.GetBytes("payload-for-unknown-extension");
+        byte[] zipped = ClipboardSyncEngine.ZipSingleFile("notes.xyz", original);
+        using (var zip = new System.IO.Compression.ZipArchive(new MemoryStream(zipped), System.IO.Compression.ZipArchiveMode.Read))
+        {
+            Assert.Single(zip.Entries);
+            Assert.Equal("notes.xyz", zip.Entries[0].FullName);
+            using var es = zip.Entries[0].Open();
+            using var ms = new MemoryStream();
+            es.CopyTo(ms);
+            Assert.Equal(original, ms.ToArray());
+        }
         Assert.Equal(".rar", PasteboardUtis.DetectExtensionFromMagicBytes([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01]));
         Assert.Equal(".heic", PasteboardUtis.DetectExtensionFromMagicBytes([0x00, 0x00, 0x00, 0x18, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'h', (byte)'e', (byte)'i', (byte)'c']));
 
@@ -344,7 +357,8 @@ public sealed class ClipboardEngineTests : IDisposable
         engine.AddHistory(bigEntry);
 
         Assert.Equal(1, countWhenEventFired);
-        Assert.Equal(512 * 1024, eventPayloadLen);
+        // The event carries the stored (trimmed) entry so subscribers cannot keep MBs alive.
+        Assert.Equal(0, eventPayloadLen);
         Assert.Empty(engine.History[0].RawPayload);
     }
 
@@ -413,7 +427,7 @@ public sealed class ClipboardEngineTests : IDisposable
                     if (n == 0) break;
                     recvBuf.AddRange(scratch.AsSpan(0, n));
 
-                    while (AppleProtocol.RemoteXpc.Http2Codec.TryParseFrame(recvBuf.ToArray(), out var frame, out int consumed))
+                    while (AppleProtocol.RemoteXpc.Http2Codec.TryParseFrame(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(recvBuf), out var frame, out int consumed))
                     {
                         recvBuf.RemoveRange(0, consumed);
                         if (frame is AppleProtocol.RemoteXpc.Http2Frame.PingFrame pf && (pf.Flags & 0x01) == 0)
@@ -431,7 +445,7 @@ public sealed class ClipboardEngineTests : IDisposable
                                 await ns.FlushAsync();
                             }
                             ch1Buf.AddRange(df.Payload);
-                            while (AppleProtocol.RemoteXpc.XpcMessage.TryDecode(ch1Buf.ToArray(), out var xpcMsg, out int xConsumed))
+                            while (AppleProtocol.RemoteXpc.XpcMessage.TryDecode(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ch1Buf), out var xpcMsg, out int xConsumed))
                             {
                                 ch1Buf.RemoveRange(0, xConsumed);
                                 string? cmd = xpcMsg?.Body?.ToPlist().Get("command")?.AsString();
@@ -507,9 +521,11 @@ public sealed class ClipboardEngineTests : IDisposable
         bool eventFiredAfterStop = false;
         bridge.LocalClipboardChanged += () => eventFiredAfterStop = true;
 
-        // Stopping without UI dispatch must preserve existing LocalClipboardChanged subscribers across reconnects.
+        // Stopping without UI dispatch must preserve existing LocalClipboardChanged subscribers across reconnects,
+        // and a late capture after stop must return null instead of reopening the clipboard.
         bridge.StopWatchingImmediateNoDispatch();
         Assert.False(eventFiredAfterStop);
+        Assert.Null(await bridge.CaptureCurrentAsync());
 
         var inbox = new ClipboardInboxWriter(_tempDir);
         string dummyFile = Path.Combine(inbox.InboxDirectory, "test-foto.png");
@@ -630,7 +646,7 @@ public sealed class ClipboardEngineTests : IDisposable
                     st.Seq += (uint)settings.Length;
                 }
 
-                while (AppleProtocol.RemoteXpc.Http2Codec.TryParseFrame(st.Buf.ToArray(), out var frame, out int consumed))
+                while (AppleProtocol.RemoteXpc.Http2Codec.TryParseFrame(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(st.Buf), out var frame, out int consumed))
                 {
                     st.Buf.RemoveRange(0, consumed);
                     if (frame is AppleProtocol.RemoteXpc.Http2Frame.PingFrame pf && (pf.Flags & 0x01) == 0)
@@ -643,7 +659,7 @@ public sealed class ClipboardEngineTests : IDisposable
                     else if (frame is AppleProtocol.RemoteXpc.Http2Frame.DataFrame df && df.StreamId == 1)
                     {
                         st.Ch1.AddRange(df.Payload);
-                        while (AppleProtocol.RemoteXpc.XpcMessage.TryDecode(st.Ch1.ToArray(), out var xm, out int xc))
+                        while (AppleProtocol.RemoteXpc.XpcMessage.TryDecode(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(st.Ch1), out var xm, out int xc))
                         {
                             st.Ch1.RemoveRange(0, xc);
                             var pl = xm?.Body?.ToPlist();

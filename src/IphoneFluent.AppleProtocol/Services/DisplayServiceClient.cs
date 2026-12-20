@@ -19,6 +19,7 @@ public sealed class DisplayServiceClient : IAsyncDisposable, IDisposable
     private const ulong ClientSupportedFeatures = 140;
 
     private readonly RemoteXpcClient _xpc;
+    private readonly SemaphoreSlim _rpcLock = new(1, 1);
 
     private DisplayServiceClient(RemoteXpcClient xpc)
     {
@@ -151,15 +152,23 @@ public sealed class DisplayServiceClient : IAsyncDisposable, IDisposable
             ct).ConfigureAwait(false);
     }
 
+    public string? FaultReason => _xpc.FaultReason;
+
     public async Task<bool> PingAsync(TimeSpan timeout, CancellationToken ct = default)
     {
-        using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        pingCts.CancelAfter(timeout);
         try
         {
-            return await _xpc.PingAndMeasureRttMsAsync(timeout, pingCts.Token).ConfigureAwait(false) is not null;
+            return await _xpc.PingAndMeasureRttMsAsync(timeout, ct).ConfigureAwait(false) is not null;
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
             return false;
         }
@@ -188,15 +197,25 @@ public sealed class DisplayServiceClient : IAsyncDisposable, IDisposable
             ["CoreDevice.invocationIdentifier"] = XpcObject.String(Guid.NewGuid().ToString("D"))
         };
 
-        await _xpc.SendObjectAsync(XpcObject.Dict(req), expectReply: true, ct).ConfigureAwait(false);
-        var reply = await _xpc.ReceiveAsync(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
-
-        if (reply.Get("CoreDevice.output") is { } output)
+        // Serialize request/reply pairs: ReplyChannel is an uncorrelated FIFO, so overlapping
+        // invocations could hand one call's reply to the other.
+        await _rpcLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            return output;
+            await _xpc.SendObjectAsync(XpcObject.Dict(req), expectReply: true, ct).ConfigureAwait(false);
+            var reply = await _xpc.ReceiveAsync(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
+
+            if (reply.Get("CoreDevice.output") is { } output)
+            {
+                return output;
+            }
+            string? err = reply.Get("CoreDevice.error")?.Get("userInfo")?.Get("NSLocalizedDescription")?.AsString();
+            throw new CoreDeviceException($"DisplayService {featureId} failed: {err ?? "rejected"}");
         }
-        string? err = reply.Get("CoreDevice.error")?.Get("userInfo")?.Get("NSLocalizedDescription")?.AsString();
-        throw new CoreDeviceException($"DisplayService {featureId} failed: {err ?? "rejected"}");
+        finally
+        {
+            _rpcLock.Release();
+        }
     }
 
     public static uint GenerateNonZeroSsrc()
@@ -252,7 +271,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
     private uint _highestSeq;
     private int _frameCounter;
     private uint _lastSrNtpMid;
-    private int _firSeq = 1;
+    private int _firSeq;
 
     private readonly ushort _audioRemoteRtcpPort;
     private readonly uint _audioOurSsrc;
@@ -262,15 +281,31 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
     private long _audioLastSrTimestamp;
 
     private static readonly TimeSpan LivenessInterval = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan LivenessPingTimeout = TimeSpan.FromSeconds(2);
-    private const int MaxMissedPings = 2;
+    private static readonly TimeSpan LivenessPingTimeout = TimeSpan.FromSeconds(4);
+    // Four consecutive misses with no inbound RTP activity before declaring the stream dead:
+    // Tailscale/high-RTT links can stall the control stream briefly during HID/auto-unlock bursts.
+    private const int MaxMissedPings = 4;
+    private const long RecentRxGraceMs = 12_000;
+    private long _lastRxTickMs;
     private readonly CancellationTokenSource _cts = new();
+    private const int DecodeQueueCapacity = 4;
+    private const int MaxConsecutivePFrameDrops = 30;
+    private readonly System.Threading.Channels.Channel<VideoAccessUnit> _decodeQueue =
+        System.Threading.Channels.Channel.CreateBounded<VideoAccessUnit>(
+            new System.Threading.Channels.BoundedChannelOptions(DecodeQueueCapacity)
+            {
+                SingleReader = true,
+                SingleWriter = true,
+                FullMode = System.Threading.Channels.BoundedChannelFullMode.Wait
+            });
     private Task? _rxTask;
+    private Task? _decodeTask;
     private Task? _rctlTask;
     private Task? _audioRxTask;
     private Task? _audioRtcpTask;
     private Task? _livenessTask;
     private volatile bool _waitingForKeyframe;
+    private int _pframesSkipped;
     private long _lastKeyframeRequestTickMs;
     private int _disposed;
 
@@ -304,6 +339,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
     public event Action<VideoAccessUnit>? AccessUnitReceived;
     public event Action<AudioAccessUnit>? AudioAccessUnitReceived;
     public event Action<string>? StreamFaulted;
+    public event Action<string>? LogMessage;
 
     public static async Task<DisplayMediaStreamSession> StartAsync(
         IphoneSession iphoneSession,
@@ -406,12 +442,23 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
 
     public Task RequestKeyframeAsync()
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return Task.CompletedTask;
+        }
         uint theirSsrc = Volatile.Read(ref _theirSsrc);
         if (_remoteRtcpPort == 0 || theirSsrc == 0) return Task.CompletedTask;
         byte fir = unchecked((byte)Interlocked.Increment(ref _firSeq));
         uint high = Volatile.Read(ref _highestSeq);
         byte[] pkt = RtcpCodec.BuildKeyframeRequest(_ourSsrc, theirSsrc, high, fir, "IphoneFluent");
-        return SendUdpBestEffortAsync(_udp, _remoteRtcpPort, pkt, _cts.Token);
+        try
+        {
+            return SendUdpBestEffortAsync(_udp, _remoteRtcpPort, pkt, _cts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            return Task.CompletedTask;
+        }
     }
 
     private void RequestKeyframeThrottled()
@@ -432,6 +479,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
     private void StartLoops()
     {
         _rxTask = Task.Run(() => ReceiveLoopAsync(_cts.Token));
+        _decodeTask = Task.Run(() => DecodeLoopAsync(_cts.Token));
         _rctlTask = Task.Run(() => FeedbackLoopAsync(_cts.Token));
         if (_audioUdp is not null)
         {
@@ -444,6 +492,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
     private async Task LivenessLoopAsync(CancellationToken ct)
     {
         int missedPings = 0;
+        Volatile.Write(ref _lastRxTickMs, Environment.TickCount64);
         try
         {
             await Task.Delay(LivenessInterval, ct).ConfigureAwait(false);
@@ -468,11 +517,23 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
                 {
                     missedPings = 0;
                 }
-                else if (++missedPings >= MaxMissedPings)
+                else if (Environment.TickCount64 - Volatile.Read(ref _lastRxTickMs) < RecentRxGraceMs)
                 {
-                    StreamFaulted?.Invoke(
-                        "Display connection lost: no response from iPhone to keepalive pings.");
-                    return;
+                    // RTP video/audio is still arriving, so the tunnel itself is alive even if the
+                    // control stream's PING ACK was delayed. Do not count it as a missed keepalive.
+                    missedPings = 0;
+                }
+                else
+                {
+                    missedPings++;
+                    long rxAgeMs = Environment.TickCount64 - Volatile.Read(ref _lastRxTickMs);
+                    RaiseLog($"Liveness ping missed ({missedPings}/{MaxMissedPings}, rxAge={rxAgeMs}ms, fault={_controlClient.FaultReason ?? "none"}).");
+                    if (missedPings >= MaxMissedPings || _controlClient.FaultReason is not null)
+                    {
+                        RaiseStreamFaulted(
+                            $"Display connection lost: no response from iPhone to {missedPings} keepalive pings.");
+                        return;
+                    }
                 }
 
                 await Task.Delay(LivenessInterval, ct).ConfigureAwait(false);
@@ -480,6 +541,10 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+        }
+        catch (Exception ex)
+        {
+            RaiseStreamFaulted($"Display liveness monitor failed: {ex.Message}");
         }
     }
 
@@ -490,6 +555,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
             while (!ct.IsCancellationRequested)
             {
                 var datagram = await _udp.ReceiveAsync(ct).ConfigureAwait(false);
+                Volatile.Write(ref _lastRxTickMs, Environment.TickCount64);
                 if (RtcpCodec.IsRtcp(datagram.Payload))
                 {
                     if (RtcpCodec.ParseFirstSenderReport(datagram.Payload) is { } sr)
@@ -506,8 +572,14 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
                 {
                     _baseSeq = rtp.SequenceNumber;
                 }
-                uint extSeq = ExtendSequence(Volatile.Read(ref _highestSeq), rtp.SequenceNumber);
-                Volatile.Write(ref _highestSeq, extSeq);
+                // Only advance the extended highest sequence: late out-of-order packets must not
+                // regress it (which corrupts RCTL relative-seq and RR/REMB across wrap).
+                uint prevHigh = Volatile.Read(ref _highestSeq);
+                uint extSeq = ExtendSequence(prevHigh, rtp.SequenceNumber);
+                if (extSeq > prevHigh)
+                {
+                    Volatile.Write(ref _highestSeq, extSeq);
+                }
 
                 var units = _depacketizer.PushPacket(in rtp);
                 if (_depacketizer.TakeLossDetected())
@@ -517,13 +589,35 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
                 }
                 foreach (var au in units)
                 {
-                    if (_waitingForKeyframe)
+                    if (au.IsKeyframe)
                     {
-                        if (!au.IsKeyframe)
+                        _waitingForKeyframe = false;
+                        _pframesSkipped = 0;
+                    }
+                    else if (_waitingForKeyframe)
+                    {
+                        // If the keyframe request itself is lost in a weak-link burst, waiting
+                        // forever freezes the screen. Request again and, after enough skipped
+                        // frames, decode the next P-frame anyway so the picture can recover.
+                        if (++_pframesSkipped > MaxConsecutivePFrameDrops)
                         {
+                            _pframesSkipped = 0;
+                            _waitingForKeyframe = false;
+                            RequestKeyframeThrottled();
+                        }
+                        else
+                        {
+                            if (_pframesSkipped % 3 == 0) RequestKeyframeThrottled();
                             continue;
                         }
-                        _waitingForKeyframe = false;
+                    }
+                    if (!au.IsKeyframe && _decodeQueue.Reader.Count >= DecodeQueueCapacity - 1)
+                    {
+                        // Dropping a P-frame breaks the decode reference chain; wait for a
+                        // fresh keyframe instead of letting the picture freeze permanently.
+                        _waitingForKeyframe = true;
+                        RequestKeyframeThrottled();
+                        continue;
                     }
                     Interlocked.Increment(ref _frameCounter);
                     if (_remoteRtcpPort != 0)
@@ -531,7 +625,15 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
                         byte[] ack = RtcpCodec.BuildFrameAck(_ourSsrc, au.RtpTimestamp);
                         _ = SendUdpBestEffortAsync(_udp, _remoteRtcpPort, ack, ct);
                     }
-                    AccessUnitReceived?.Invoke(au);
+                    // Hand decoding/presentation to a dedicated consumer so slow decoder or GPU
+                    // work never stalls UDP reception, ACK feedback, or causes an unbounded
+                    // backlog. When the bounded queue is full, drop this frame and request a
+                    // fresh keyframe instead of blocking reception or increasing latency.
+                    if (!_decodeQueue.Writer.TryWrite(au))
+                    {
+                        _waitingForKeyframe = true;
+                        RequestKeyframeThrottled();
+                    }
                 }
             }
         }
@@ -543,7 +645,30 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            StreamFaulted?.Invoke($"Display UDP receiver stopped: {ex.Message}");
+            RaiseStreamFaulted($"Display UDP receiver stopped: {ex.Message}");
+        }
+    }
+
+    private async Task DecodeLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var au in _decodeQueue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                // A throwing subscriber must not kill the decode loop: that surfaced as a
+                // "display disconnected by itself" stream fault from an app-layer exception.
+                // Drop the frame instead of faulting the stream, which would reconnect-loop.
+                try
+                {
+                    AccessUnitReceived?.Invoke(au);
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
     }
 
@@ -554,6 +679,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
             while (!ct.IsCancellationRequested)
             {
                 var datagram = await audioUdp.ReceiveAsync(ct).ConfigureAwait(false);
+                Volatile.Write(ref _lastRxTickMs, Environment.TickCount64);
                 if (RtcpCodec.IsRtcp(datagram.Payload))
                 {
                     if (RtcpCodec.ParseFirstSenderReport(datagram.Payload) is { } sr)
@@ -571,14 +697,27 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
                 }
 
                 if (Volatile.Read(ref _audioTheirSsrc) == 0) Volatile.Write(ref _audioTheirSsrc, rtp.Ssrc);
-                Volatile.Write(ref _audioHighestSeq, ExtendSequence(Volatile.Read(ref _audioHighestSeq), rtp.SequenceNumber));
+                {
+                    uint prevHigh = Volatile.Read(ref _audioHighestSeq);
+                    uint audioExt = ExtendSequence(prevHigh, rtp.SequenceNumber);
+                    if (audioExt > prevHigh)
+                    {
+                        Volatile.Write(ref _audioHighestSeq, audioExt);
+                    }
+                }
 
-                AudioAccessUnitReceived?.Invoke(new AudioAccessUnit(
-                    rtp.SequenceNumber,
-                    rtp.Timestamp,
-                    rtp.PayloadType,
-                    rtp.Marker,
-                    rtp.Payload.ToArray()));
+                try
+                {
+                    AudioAccessUnitReceived?.Invoke(new AudioAccessUnit(
+                        rtp.SequenceNumber,
+                        rtp.Timestamp,
+                        rtp.PayloadType,
+                        rtp.Marker,
+                        rtp.Payload.ToArray()));
+                }
+                catch
+                {
+                }
             }
         }
         catch (OperationCanceledException)
@@ -589,7 +728,7 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            StreamFaulted?.Invoke($"Audio UDP receiver stopped: {ex.Message}");
+            RaiseStreamFaulted($"Audio UDP receiver stopped: {ex.Message}");
         }
     }
 
@@ -682,6 +821,16 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
         }
     }
 
+    private void RaiseStreamFaulted(string message)
+    {
+        try { StreamFaulted?.Invoke(message); } catch { }
+    }
+
+    private void RaiseLog(string message)
+    {
+        try { LogMessage?.Invoke(message); } catch { }
+    }
+
     private static async Task SendUdpBestEffortAsync(TunnelUdpSocket sock, ushort remotePort, byte[] payload, CancellationToken ct)
     {
         try
@@ -695,7 +844,6 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
         {
         }
     }
-
     internal static uint ExtendSequence(uint previousExtended, ushort currentSeq)
     {
         ushort prevLow = (ushort)(previousExtended & 0xFFFF);
@@ -725,7 +873,9 @@ public sealed class DisplayMediaStreamSession : IAsyncDisposable
         _audioUdp?.Dispose();
         _udp.Dispose();
         await _controlClient.DisposeAsync().ConfigureAwait(false);
+        _decodeQueue.Writer.TryComplete();
         if (_rxTask is not null) { try { await _rxTask.ConfigureAwait(false); } catch { } }
+        if (_decodeTask is not null) { try { await _decodeTask.ConfigureAwait(false); } catch { } }
         if (_rctlTask is not null) { try { await _rctlTask.ConfigureAwait(false); } catch { } }
         if (_audioRxTask is not null) { try { await _audioRxTask.ConfigureAwait(false); } catch { } }
         if (_audioRtcpTask is not null) { try { await _audioRtcpTask.ConfigureAwait(false); } catch { } }

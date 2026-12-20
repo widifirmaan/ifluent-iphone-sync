@@ -295,8 +295,12 @@ public static partial class PasteboardUtis
         {
             s = Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
         }
-        else if (string.Equals(uti, Utf16PlainText, StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(uti, Utf16ExternalPlainText, StringComparison.OrdinalIgnoreCase))
+        else if (string.Equals(uti, Utf16ExternalPlainText, StringComparison.OrdinalIgnoreCase))
+        {
+            // "external" is the network-order variant: UTF-16 big-endian without a BOM.
+            s = Encoding.BigEndianUnicode.GetString(bytes);
+        }
+        else if (string.Equals(uti, Utf16PlainText, StringComparison.OrdinalIgnoreCase))
         {
             s = Encoding.Unicode.GetString(bytes);
         }
@@ -818,12 +822,29 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
     public const int PlainDataFallbackMaxBytes = 1024 * 1024;
 
     private readonly RemoteXpcClient _xpc;
+    private readonly SemaphoreSlim _rpcLock = new(1, 1);
 
     public bool IsFaulted => _xpc.IsFaulted;
 
     private PasteboardServiceClient(RemoteXpcClient xpc)
     {
         _xpc = xpc;
+    }
+
+    private async Task<PlistValue> SendReceiveLockedAsync(XpcObject request, TimeSpan timeout, CancellationToken ct, long? expectedBytes = null, Action<long, long>? onProgress = null)
+    {
+        // ReplyChannel is an uncorrelated FIFO; serialize request/reply pairs so a late reply
+        // from a timed-out call cannot be consumed as the answer to the next one.
+        await _rpcLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await _xpc.SendObjectAsync(request, expectReply: true, ct, onProgress).ConfigureAwait(false);
+            return await _xpc.ReceiveAsync(timeout, ct, expectedBytes, expectedBytes.HasValue ? onProgress : null).ConfigureAwait(false);
+        }
+        finally
+        {
+            _rpcLock.Release();
+        }
     }
 
     public static async Task<PasteboardServiceClient> CreateAsync(Stream stream, CancellationToken ct = default)
@@ -854,18 +875,22 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
             ["pasteboardName"] = XpcObject.String(pasteboardName),
             ["dataPolicy"] = (policy ?? PasteboardDataPolicy.AllResolved).ToXpc()
         });
-        await _xpc.SendObjectAsync(req, expectReply: true, ct).ConfigureAwait(false);
-        var reply = await _xpc.ReceiveAsync(timeout ?? TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+        var reply = await SendReceiveLockedAsync(req, timeout ?? TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
         ThrowIfServiceError(reply);
         return PasteboardSnapshot.Parse(reply);
     }
 
-    public Task<bool> PingKeepaliveAsync(TimeSpan timeout, CancellationToken ct = default) =>
-        _xpc.PingAndMeasureRttMsAsync(timeout, ct).ContinueWith(
-            static t => t.IsCompletedSuccessfully && t.Result.HasValue,
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
+    public async Task<bool> PingKeepaliveAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        try
+        {
+            return await _xpc.PingAndMeasureRttMsAsync(timeout, ct).ConfigureAwait(false) is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public async Task<byte[]?> ResolveAsync(
         long itemIndex,
@@ -882,8 +907,7 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
             ["itemIndex"] = XpcObject.Int64(itemIndex),
             ["type"] = XpcObject.String(uti)
         });
-        await _xpc.SendObjectAsync(req, expectReply: true, ct).ConfigureAwait(false);
-        var reply = await _xpc.ReceiveAsync(TimeSpan.FromSeconds(120), ct, expectedBytes, onProgress).ConfigureAwait(false);
+        var reply = await SendReceiveLockedAsync(req, TimeSpan.FromSeconds(120), ct, expectedBytes, onProgress).ConfigureAwait(false);
         ThrowIfServiceError(reply);
         return reply.Get("data")?.AsData();
     }
@@ -1041,8 +1065,7 @@ public sealed class PasteboardServiceClient : IAsyncDisposable, IDisposable
         });
 
         int timeoutSeconds = Math.Clamp((int)(30 + totalBytes / (256 * 1024)), 30, 180);
-        await _xpc.SendObjectAsync(msg, expectReply: true, ct, onProgress).ConfigureAwait(false);
-        var reply = await _xpc.ReceiveAsync(TimeSpan.FromSeconds(timeoutSeconds), ct).ConfigureAwait(false);
+        var reply = await SendReceiveLockedAsync(msg, TimeSpan.FromSeconds(timeoutSeconds), ct, onProgress: onProgress).ConfigureAwait(false);
         ThrowIfServiceError(reply);
         return reply.Get("pasteboard")?.Get("metadata")?.Get("changeCount")?.AsInt64();
     }

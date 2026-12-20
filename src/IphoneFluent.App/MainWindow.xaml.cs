@@ -40,14 +40,19 @@ public sealed partial class MainWindow : Window
     private static readonly SolidColorBrush AlertWarnBrush = new(Color.FromArgb(255, 255, 185, 0));
 
     private readonly Queue<(string Message, IphoneControllerService.InfoBarSeverityKind Kind)> _alertQueue = new();
+    private IphoneControllerService.InfoBarSeverityKind _currentAlertKind = IphoneControllerService.InfoBarSeverityKind.Warning;
     private readonly SemaphoreSlim _dialogGate = new(1, 1);
     private readonly TrackpadScrollPlanner _scrollPlanner = new();
+    private readonly TrackpadScrollPlanner _scrollPlannerH = new();
     private DispatcherTimer? _scrollPumpTimer;
     private int _reanchorVerifyBudget;
     private bool _swapChainAttached;
     private bool _pointerDown;
+    private bool _pointerMovedPastDeadzone;
     private double _pressPixelX;
     private double _pressPixelY;
+    private double _lastNormX = 0.5;
+    private double _lastNormY = 0.5;
     private string? _pendingBannerActionUrl;
     private bool _currentAlertIsConnectionNotice;
     private bool _closingStarted;
@@ -79,12 +84,16 @@ public sealed partial class MainWindow : Window
     private const uint TpmNonotify = 0x0000;
     private bool _exitRequested;
     private bool _hideToTrayInProgress;
+    private int _showFromTrayGeneration;
     private bool _trayIconAdded;
+    private nint _trayIconHandle;
 
     private const int GwlpWndProc = -4;
     private const uint WmQueryEndSession = 0x0011;
     private const uint WmEndSession = 0x0016;
     private const uint WmClipboardUpdate = 0x031D;
+    private const uint WmSize = 0x0005;
+    private const int SizeMinimized = 1;
     private const int SwRestore = 9;
 
     private delegate nint WndProcDelegate(nint hWnd, uint msg, nint wParam, nint lParam);
@@ -122,6 +131,16 @@ public sealed partial class MainWindow : Window
         public nint hIcon;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
         public string szTip;
+        public uint dwState;
+        public uint dwStateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+        public string szInfo;
+        public uint uVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string szInfoTitle;
+        public uint dwInfoFlags;
+        public Guid guidItem;
+        public nint hBalloonIcon;
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -132,6 +151,9 @@ public sealed partial class MainWindow : Window
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern nint LoadImage(nint hInst, string lpszName, uint uType, int cxDesired, int cyDesired, uint fuLoad);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(nint hIcon);
 
     private const uint ImageIcon = 1;
     private const uint LrLoadFromFile = 0x00000010;
@@ -159,6 +181,11 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         NotificationsListView.IsItemClickEnabled = true;
         NotificationsListView.ItemClick += NotificationsListView_ItemClick;
+        LockedPrivacyModal.ScrimBrush = new SolidColorBrush(Colors.Transparent);
+        ConnectionModal.ScrimBrush = new SolidColorBrush(Colors.Transparent);
+        ConnectionModal.PrimaryClicked += (_, _) => OverlayConnectWifiBtn_Click(this, new RoutedEventArgs());
+        CenterAlertModal.PrimaryClicked += CenterAlertCloseBtn_Click;
+        CenterAlertModal.SecondaryClicked += CenterAlertActionBtn_Click;
 
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
@@ -178,13 +205,7 @@ public sealed partial class MainWindow : Window
         Controller.StateChanged += RefreshUiFromController;
         Controller.PreferencesChanged += LoadTailscalePreferencesToUi;
         Controller.NotificationActivationRequested += ShowFromWindowsNotification;
-        Controller.VideoSizeChanged += size =>
-        {
-            _landscapeMode = size.Width > size.Height;
-            _reanchorVerifyBudget = 2;
-            FitWindowToVideoAspect();
-            RefreshUiFromController();
-        };
+        Controller.VideoSizeChanged += OnVideoSizeChanged;
         Controller.EnvironmentChecked += ApplyEnvironmentReport;
         Controller.BannerNotification += ShowBanner;
 
@@ -195,10 +216,12 @@ public sealed partial class MainWindow : Window
             if (args.WindowActivationState == WindowActivationState.Deactivated)
             {
                 bool hadPointer = _pointerDown;
+                bool hadScroll = _scrollPlanner.IsActive || _scrollPlannerH.IsActive;
                 _pointerDown = false;
-                CancelActiveTrackpadScroll(sendRelease: false);
+                _pointerMovedPastDeadzone = false;
+                CancelActiveTrackpadScroll(sendRelease: true);
                 try { TouchOverlay.ReleasePointerCaptures(); } catch { }
-                _ = Controller.ReleaseAllInputAsync(releaseTouch: hadPointer);
+                _ = Controller.ReleaseAllInputAsync(releaseTouch: hadPointer || hadScroll);
             }
         };
         RootNav.Loaded += (_, _) =>
@@ -226,8 +249,6 @@ public sealed partial class MainWindow : Window
         {
             var prefs = Controller.Preferences.Current;
             AutoForwardAudioToggle.IsOn = prefs.AutoForwardAudioOnConnect;
-            AutoMuteSpeakerToggle.IsOn = prefs.AutoMuteIphoneSpeakerOnForward;
-            AutoMuteSpeakerToggle.IsEnabled = prefs.AutoForwardAudioOnConnect;
             AutoDimScreenToggle.IsOn = prefs.AutoDimScreenOnConnect;
             AutoLockOnStopToggle.IsOn = prefs.AutoLockScreenOnStop;
             ForwardNotificationsToggle.IsOn = prefs.ForwardNotificationsToWindows;
@@ -257,7 +278,9 @@ public sealed partial class MainWindow : Window
                 existing?.NoPin ?? false,
                 ct);
 
-            return res.Saved ? (res.Pin, res.NoPin) : (null, true);
+            // "Skip for now" must preserve the current PIN state instead of saving
+            // NoPin=true, which previously wiped an existing PIN and disabled auto-unlock.
+            return res.Saved ? (res.Pin, res.NoPin) : (existing?.Pin, existing?.NoPin ?? false);
         }, ct);
 
     private async Task<T> ShowSerializedDialogAsync<T>(Func<Task<T>> dialogFactory, CancellationToken ct = default)
@@ -275,10 +298,14 @@ public sealed partial class MainWindow : Window
                         tcs.TrySetCanceled();
                         return;
                     }
+                    if (CenterAlertModal.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(CenterAlertModal.Message))
+                    {
+                        // Preserve the alert currently on screen so it is not lost under the dialog.
+                        _alertQueue.Enqueue((CenterAlertModal.Message, _currentAlertKind));
+                    }
                     _currentAlertIsConnectionNotice = false;
                     _pendingBannerActionUrl = null;
-                    _alertQueue.Clear();
-                    CenterAlertOverlay.Visibility = Visibility.Collapsed;
+                    CenterAlertModal.Visibility = Visibility.Collapsed;
                     T result = await dialogFactory();
                     tcs.TrySetResult(result);
                 }
@@ -289,6 +316,14 @@ public sealed partial class MainWindow : Window
                 catch (Exception ex)
                 {
                     tcs.TrySetException(ex);
+                }
+                finally
+                {
+                    // Re-present any alert that was queued behind the dialog.
+                    if (!_closingStarted && CenterAlertModal.Visibility != Visibility.Visible)
+                    {
+                        DismissOrAdvanceCenterAlert();
+                    }
                 }
             }))
             {
@@ -461,25 +496,25 @@ public sealed partial class MainWindow : Window
     {
         bool connected = Controller.IsConnected;
         bool streamReady = Controller.IsMirrorStreamReady;
+        bool alertVisible = CenterAlertModal.Visibility == Visibility.Visible;
         var dev = Controller.CurrentDevice;
         var phase = Controller.Phase;
 
-        MirrorEmptyOverlay.Visibility = (streamReady || CenterAlertOverlay.Visibility == Visibility.Visible)
-            ? Visibility.Collapsed
-            : Visibility.Visible;
+        ConnectionModal.Visibility = (streamReady || alertVisible) ? Visibility.Collapsed : Visibility.Visible;
         bool lockedOverlay = streamReady && (Controller.IsIphoneLocked || Controller.IsUnlocking);
         bool blurVisible = !streamReady || lockedOverlay;
         MirrorBlurScrim.Visibility = blurVisible ? Visibility.Visible : Visibility.Collapsed;
-        LockedPrivacyBadge.Visibility = lockedOverlay ? Visibility.Visible : Visibility.Collapsed;
+        LockedPrivacyModal.Visibility = lockedOverlay ? Visibility.Visible : Visibility.Collapsed;
+        LockedPrivacyModal.Glyph = "\uE72E";
         if (Controller.IsUnlocking)
         {
-            LockedPrivacyTitleText.Text = "Unlocking iPhone...";
-            LockedPrivacySubtitleText.Text = "Waking screen and entering saved passcode.";
+            LockedPrivacyModal.Title = "Unlocking iPhone...";
+            LockedPrivacyModal.Message = "Waking screen and entering saved passcode.";
         }
         else if (lockedOverlay)
         {
-            LockedPrivacyTitleText.Text = "iPhone Locked";
-            LockedPrivacySubtitleText.Text = "Screen blurred for privacy. Click Unlock below to resume.";
+            LockedPrivacyModal.Title = "iPhone Locked";
+            LockedPrivacyModal.Message = "Screen blurred for privacy. Click Unlock below to resume.";
         }
         Controller.Presenter.SetPrivacyBlur(blurVisible);
 
@@ -505,7 +540,8 @@ public sealed partial class MainWindow : Window
             or ConnectionPhase.ConnectedUsb
             or ConnectionPhase.ConnectedWifi);
 
-        OverlayTitleText.Text = phase switch
+        ConnectionModal.Glyph = "\uE8EA";
+        ConnectionModal.Title = phase switch
         {
             ConnectionPhase.UsbDetected => "USB iPhone Detected",
             ConnectionPhase.WaitingForTrust => "Tap 'Trust' on iPhone",
@@ -523,33 +559,32 @@ public sealed partial class MainWindow : Window
 
         if ((busy || phase is ConnectionPhase.Error or ConnectionPhase.WaitingForUsbUnplug) && !string.IsNullOrWhiteSpace(Controller.StatusMessage))
         {
-            OverlaySubtitleText.Text = Controller.StatusMessage;
-            OverlaySubtitleText.Visibility = Visibility.Visible;
+            ConnectionModal.Message = Controller.StatusMessage;
         }
         else
         {
-            OverlaySubtitleText.Text = string.Empty;
-            OverlaySubtitleText.Visibility = Visibility.Collapsed;
+            ConnectionModal.Message = string.Empty;
         }
 
-        OverlayProgressBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
-        OverlayProgressBar.IsIndeterminate = phase is ConnectionPhase.SearchingWifi or ConnectionPhase.WaitingForTrust or ConnectionPhase.ConnectedUsb or ConnectionPhase.ConnectedWifi;
-        OverlayProgressBar.Value = Controller.ProgressPercent;
+        ConnectionModal.ShowBusyBar = busy;
+        ConnectionModal.IsBusyIndeterminate = phase is ConnectionPhase.SearchingWifi or ConnectionPhase.WaitingForTrust or ConnectionPhase.ConnectedUsb or ConnectionPhase.ConnectedWifi;
+        ConnectionModal.BusyValue = Controller.ProgressPercent;
 
         bool transferVisible = Controller.IsClipboardTransferActive && connected;
-        ClipboardTransferOverlay.Visibility = transferVisible ? Visibility.Visible : Visibility.Collapsed;
+        ClipboardTransferModal.Visibility = transferVisible ? Visibility.Visible : Visibility.Collapsed;
         if (transferVisible)
         {
-            ClipboardTransferTitleText.Text = Controller.ClipboardTransferTitle;
-            ClipboardTransferDetailText.Text = Controller.ClipboardTransferDetail;
-            ClipboardTransferPercentText.Text = $"{Controller.ClipboardTransferPercent:F0}%";
-            ClipboardTransferProgressBar.Value = Controller.ClipboardTransferPercent;
+            ClipboardTransferModal.Glyph = string.Empty;
+            ClipboardTransferModal.Title = Controller.ClipboardTransferTitle;
+            ClipboardTransferModal.Message = Controller.ClipboardTransferDetail;
+            ClipboardTransferModal.ShowPercent = true;
+            ClipboardTransferModal.ProgressValue = Controller.ClipboardTransferPercent;
         }
 
         bool hasSavedWifi = Controller.SavedDevices.Any(d => d.HasRemotePairing);
-        OverlayConnectWifiBtn.Visibility = (!connected && !busy && phase != ConnectionPhase.WaitingForUsbUnplug && hasSavedWifi)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        bool showReconnect = !connected && !busy && phase != ConnectionPhase.WaitingForUsbUnplug && hasSavedWifi;
+        ConnectionModal.ShowPrimary = showReconnect;
+        ConnectionModal.PrimaryText = "Reconnect";
 
         RailDeviceNameText.Text = dev is not null ? dev.Name : "Not connected";
         RailSwitchWifiBtn.IsEnabled = hasSavedWifi && phase != ConnectionPhase.WaitingForUsbUnplug && (dev is null || dev.Transport == ConnectionTransportKind.Usb);
@@ -585,7 +620,7 @@ public sealed partial class MainWindow : Window
 
         if (streamReady && !_wasConnected)
         {
-            if (_currentAlertIsConnectionNotice && CenterAlertOverlay.Visibility == Visibility.Visible)
+            if (_currentAlertIsConnectionNotice && CenterAlertModal.Visibility == Visibility.Visible)
             {
                 DismissOrAdvanceCenterAlert();
             }
@@ -600,6 +635,8 @@ public sealed partial class MainWindow : Window
     private void RefreshTailscaleUi()
     {
         var ts = Controller.TailscaleStatus;
+        // Keep the Login button usable even before a snapshot arrives (e.g. after a failed login).
+        BtnTailscaleLogin.IsEnabled = (ts?.IsLoggedIn != true) && !_tailscaleAuthBusy;
         if (ts is null)
         {
             return;
@@ -717,29 +754,42 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        // Only surface alerts, warnings, errors, and lost-connection notices in the center modal.
+        // Success/Info never block the UI with a modal: show them in the non-blocking status strip.
         if (kind is IphoneControllerService.InfoBarSeverityKind.Success or IphoneControllerService.InfoBarSeverityKind.Info)
         {
+            StatusInfoBar.Severity = kind == IphoneControllerService.InfoBarSeverityKind.Success
+                ? InfoBarSeverity.Success
+                : InfoBarSeverity.Informational;
+            StatusInfoBar.Title = kind == IphoneControllerService.InfoBarSeverityKind.Success ? "Done" : "Info";
+            StatusInfoBar.Message = message;
+            StatusInfoBar.IsOpen = true;
             return;
         }
 
-        if (CenterAlertOverlay.Visibility == Visibility.Visible)
+        // Always enqueue (bounded) so alerts arriving behind a dialog or modal keep FIFO order.
+        if (_alertQueue.Count >= 16)
         {
-            if (string.Equals(CenterAlertMessageText.Text, message, StringComparison.Ordinal) ||
-                _alertQueue.Any(x => string.Equals(x.Message, message, StringComparison.Ordinal)))
-            {
-                return;
-            }
-
-            _alertQueue.Enqueue((message, kind));
-            return;
+            _alertQueue.Dequeue();
         }
-
-        PresentCenterAlert(message, kind);
+        bool sameVisible = CenterAlertModal.Visibility == Visibility.Visible &&
+                           string.Equals(CenterAlertModal.Message, message, StringComparison.Ordinal);
+        if (!sameVisible &&
+            !_alertQueue.Any(x => string.Equals(x.Message, message, StringComparison.Ordinal)))
+        {
+            _alertQueue.Enqueue((message, kind));
+        }
+        if (CenterAlertModal.Visibility != Visibility.Visible)
+        {
+            if (_alertQueue.TryDequeue(out var next))
+            {
+                PresentCenterAlert(next.Message, next.Kind);
+            }
+        }
     }
 
     private void PresentCenterAlert(string message, IphoneControllerService.InfoBarSeverityKind kind)
     {
+        _currentAlertKind = kind;
         _currentAlertIsConnectionNotice =
             message.Contains("Lost connection", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("Could not connect", StringComparison.OrdinalIgnoreCase) ||
@@ -748,58 +798,60 @@ public sealed partial class MainWindow : Window
 
         if (kind == IphoneControllerService.InfoBarSeverityKind.Error)
         {
-            CenterAlertTitleText.Text = "Connection Error";
-            CenterAlertIcon.Glyph = "\uEA39";
-            CenterAlertIcon.Foreground = AlertErrorBrush;
+            CenterAlertModal.Title = "Connection Error";
+            CenterAlertModal.Glyph = "\uEA39";
+            CenterAlertModal.GlyphBrush = AlertErrorBrush;
         }
         else if (message.Contains("Lost connection", StringComparison.OrdinalIgnoreCase))
         {
-            CenterAlertTitleText.Text = "Connection Lost";
-            CenterAlertIcon.Glyph = "\uE7BA";
-            CenterAlertIcon.Foreground = AlertWarnBrush;
+            CenterAlertModal.Title = "Connection Lost";
+            CenterAlertModal.Glyph = "\uE7BA";
+            CenterAlertModal.GlyphBrush = AlertWarnBrush;
         }
         else if (message.Contains("Could not connect", StringComparison.OrdinalIgnoreCase))
         {
-            CenterAlertTitleText.Text = "Unable to Connect";
-            CenterAlertIcon.Glyph = "\uE7BA";
-            CenterAlertIcon.Foreground = AlertWarnBrush;
+            CenterAlertModal.Title = "Unable to Connect";
+            CenterAlertModal.Glyph = "\uE7BA";
+            CenterAlertModal.GlyphBrush = AlertWarnBrush;
         }
         else
         {
-            CenterAlertTitleText.Text = "Alert";
-            CenterAlertIcon.Glyph = "\uE7BA";
-            CenterAlertIcon.Foreground = AlertWarnBrush;
+            CenterAlertModal.Title = "Alert";
+            CenterAlertModal.Glyph = "\uE7BA";
+            CenterAlertModal.GlyphBrush = AlertWarnBrush;
         }
 
-        CenterAlertMessageText.Text = message;
+        CenterAlertModal.Message = message;
 
         _pendingBannerActionUrl = null;
         if (message.Contains("usbmuxd", StringComparison.OrdinalIgnoreCase))
         {
-            CenterAlertActionBtn.Content = "Get Apple Devices";
+            CenterAlertModal.SecondaryText = "Get Apple Devices";
             _pendingBannerActionUrl = AppleDevicesStoreUrl;
-            CenterAlertActionBtn.Visibility = Visibility.Visible;
+            CenterAlertModal.ShowSecondary = true;
         }
         else if (message.Contains("HEVC", StringComparison.OrdinalIgnoreCase))
         {
-            CenterAlertActionBtn.Content = "Get HEVC Extension";
+            CenterAlertModal.SecondaryText = "Get HEVC Extension";
             _pendingBannerActionUrl = HevcStoreUrl;
-            CenterAlertActionBtn.Visibility = Visibility.Visible;
+            CenterAlertModal.ShowSecondary = true;
         }
         else
         {
-            CenterAlertActionBtn.Visibility = Visibility.Collapsed;
+            CenterAlertModal.ShowSecondary = false;
         }
 
-        MirrorEmptyOverlay.Visibility = Visibility.Collapsed;
-        CenterAlertOverlay.Visibility = Visibility.Visible;
+        CenterAlertModal.PrimaryText = "OK";
+        CenterAlertModal.ShowPrimary = true;
+        ConnectionModal.Visibility = Visibility.Collapsed;
+        CenterAlertModal.Visibility = Visibility.Visible;
     }
 
     private void DismissOrAdvanceCenterAlert()
     {
         _currentAlertIsConnectionNotice = false;
         _pendingBannerActionUrl = null;
-        CenterAlertActionBtn.Visibility = Visibility.Collapsed;
+        CenterAlertModal.ShowSecondary = false;
 
         if (_alertQueue.TryDequeue(out var next))
         {
@@ -807,8 +859,12 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        CenterAlertOverlay.Visibility = Visibility.Collapsed;
+        CenterAlertModal.Visibility = Visibility.Collapsed;
         RefreshUiFromController();
+        if (_alertQueue.TryDequeue(out var afterRefresh))
+        {
+            PresentCenterAlert(afterRefresh.Message, afterRefresh.Kind);
+        }
     }
 
     private void CenterAlertCloseBtn_Click(object sender, RoutedEventArgs e)
@@ -868,6 +924,31 @@ public sealed partial class MainWindow : Window
             return false;
         }
 
+        if (!TryGetVideoFitRect(panelW, panelH, out double fitLeft, out double fitTop, out double fitW, out double fitH))
+        {
+            normX = 0.5;
+            normY = 0.5;
+            return false;
+        }
+
+        normX = Math.Clamp((pt.Position.X - fitLeft) / Math.Max(1.0, fitW), 0.0, 1.0);
+        normY = Math.Clamp((pt.Position.Y - fitTop) / Math.Max(1.0, fitH), 0.0, 1.0);
+        return true;
+    }
+
+    private bool TryGetVideoFitRect(
+        double panelW,
+        double panelH,
+        out double fitLeft,
+        out double fitTop,
+        out double fitW,
+        out double fitH)
+    {
+        fitLeft = 0;
+        fitTop = 0;
+        fitW = panelW;
+        fitH = panelH;
+
         var (vidW, vidH) = Controller.Presenter.CurrentVideoSize;
         if (vidW == 0 || vidH == 0)
         {
@@ -877,7 +958,6 @@ public sealed partial class MainWindow : Window
 
         double srcAspect = (double)vidW / vidH;
         double dstAspect = panelW / panelH;
-        double fitW, fitH;
         if (srcAspect > dstAspect)
         {
             fitW = panelW;
@@ -889,12 +969,24 @@ public sealed partial class MainWindow : Window
             fitW = panelH * srcAspect;
         }
 
-        double fitLeft = (panelW - fitW) / 2.0;
-        double fitTop = (panelH - fitH) / 2.0;
+        fitLeft = (panelW - fitW) / 2.0;
+        fitTop = (panelH - fitH) / 2.0;
+        return fitW >= 1 && fitH >= 1;
+    }
 
-        normX = Math.Clamp((pt.Position.X - fitLeft) / Math.Max(1.0, fitW), 0.0, 1.0);
-        normY = Math.Clamp((pt.Position.Y - fitTop) / Math.Max(1.0, fitH), 0.0, 1.0);
-        return true;
+    /// <summary>True when the pointer is over the letterboxed video, not the black bars.</summary>
+    private bool IsPointerOverVideo(PointerPoint pt)
+    {
+        double panelW = TouchOverlay.ActualWidth;
+        double panelH = TouchOverlay.ActualHeight;
+        if (panelW < 1 || panelH < 1 ||
+            !TryGetVideoFitRect(panelW, panelH, out double fitLeft, out double fitTop, out double fitW, out double fitH))
+        {
+            return false;
+        }
+        double x = pt.Position.X;
+        double y = pt.Position.Y;
+        return x >= fitLeft && x <= fitLeft + fitW && y >= fitTop && y <= fitTop + fitH;
     }
 
     private void TouchOverlay_PointerPressed(object sender, PointerRoutedEventArgs e)
@@ -919,13 +1011,27 @@ public sealed partial class MainWindow : Window
         }
 
         e.Handled = true;
+        if (!IsPointerOverVideo(pt))
+        {
+            // Presses on the letterbox bars used to clamp to 0/1 and land a phantom touch at the
+            // screen edge, which iOS apps (Files) interpret as a random tap.
+            return;
+        }
+
         _pointerDown = true;
-        var pos = pt.Position;
-        _pressPixelX = pos.X;
-        _pressPixelY = pos.Y;
-        TouchOverlay.CapturePointer(e.Pointer);
+        _pointerMovedPastDeadzone = false;
+        _pressPixelX = pt.Position.X;
+        _pressPixelY = pt.Position.Y;
+        if (!TouchOverlay.CapturePointer(e.Pointer))
+        {
+            // Without capture a release outside the overlay is lost and would leave the touch down.
+            _pointerDown = false;
+            return;
+        }
         if (TryMapPointerToNormalized(pt, out double nx, out double ny))
         {
+            _lastNormX = nx;
+            _lastNormY = ny;
             _ = Controller.SendTouchNormalizedAsync(true, nx, ny);
         }
     }
@@ -945,14 +1051,22 @@ public sealed partial class MainWindow : Window
         }
 
         e.Handled = true;
-        var p = pt.Position;
-        double dx = p.X - _pressPixelX;
-        double dy = p.Y - _pressPixelY;
-        if (dx * dx + dy * dy > 16)
+        if (!_pointerMovedPastDeadzone)
         {
+            double dx = pt.Position.X - _pressPixelX;
+            double dy = pt.Position.Y - _pressPixelY;
+            // Ignore sub-threshold jitter during a click: sending a move sample turns a tap into
+            // a drag/scroll on iOS, which is what made quick taps register as long-press or swipe.
+            if (dx * dx + dy * dy < 16)
+            {
+                return;
+            }
+            _pointerMovedPastDeadzone = true;
         }
         if (TryMapPointerToNormalized(pt, out double nx, out double ny))
         {
+            _lastNormX = nx;
+            _lastNormY = ny;
             _ = Controller.SendTouchNormalizedAsync(true, nx, ny, isMove: true);
         }
     }
@@ -962,9 +1076,9 @@ public sealed partial class MainWindow : Window
     private void TouchOverlay_PointerCaptureLost(object sender, PointerRoutedEventArgs e) => EndPointerTouch(e);
     private void TouchOverlay_PointerExited(object sender, PointerRoutedEventArgs e)
     {
-        if (_pointerDown &&
-            e.Pointer.PointerDeviceType == PointerDeviceType.Mouse &&
-            !e.GetCurrentPoint(TouchOverlay).Properties.IsLeftButtonPressed)
+        // Mouse: the button can be released outside the panel. Touch/pen: the pointer leaving the
+        // panel with no capture means the contact is gone, so the same release applies.
+        if (_pointerDown && !e.GetCurrentPoint(TouchOverlay).Properties.IsLeftButtonPressed)
         {
             EndPointerTouch(e);
         }
@@ -978,15 +1092,15 @@ public sealed partial class MainWindow : Window
         }
         e.Handled = true;
         _pointerDown = false;
+        _pointerMovedPastDeadzone = false;
         try { TouchOverlay.ReleasePointerCapture(e.Pointer); } catch { }
 
-        var pt = e.GetCurrentPoint(TouchOverlay);
-        if (TryMapPointerToNormalized(pt, out double nx, out double ny))
-        {
-            _ = Controller.SendTouchNormalizedAsync(false, nx, ny);
-        }
+        // Lift where the finger last was inside the video, not where the cursor drifted to
+        // afterwards: releasing at the clamped edge produced stray swipes/back gestures.
+        _ = Controller.SendTouchNormalizedAsync(false, _lastNormX, _lastNormY);
     }
 
+    /// <summary>Wheel-scroll deadzone / ghost-scroll tuning lives in TrackpadScrollPlanner.</summary>
     private void TouchOverlay_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
         e.Handled = true;
@@ -996,22 +1110,30 @@ public sealed partial class MainWindow : Window
         }
 
         var pt = e.GetCurrentPoint(TouchOverlay);
-        if (pt.Properties.IsHorizontalMouseWheel)
-        {
-            return;
-        }
-
         int delta = pt.Properties.MouseWheelDelta;
         if (delta == 0)
         {
             return;
         }
 
-        if (TryMapPointerToNormalized(pt, out double nx, out _))
+        if (!TryMapPointerToNormalized(pt, out double nx, out double ny))
         {
-            _scrollPlanner.AddWheelDelta(delta, nx, Environment.TickCount64);
-            EnsureScrollPumpRunning();
+            return;
         }
+
+        // Horizontal wheel drives the same drag planner with X as the travel axis, using the
+        // pointer's Y as the cross-axis anchor. Only one axis may drag at a time, otherwise the
+        // two synthetic contacts read as a pinch.
+        TrackpadScrollPlanner target = pt.Properties.IsHorizontalMouseWheel ? _scrollPlannerH : _scrollPlanner;
+        TrackpadScrollPlanner other = ReferenceEquals(target, _scrollPlanner) ? _scrollPlannerH : _scrollPlanner;
+        var cancelled = other.CancelActive();
+        if (cancelled is { } c)
+        {
+            _ = Controller.ExecuteScrollCommandAsync(c with { Horizontal = !ReferenceEquals(other, _scrollPlanner) });
+        }
+
+        target.AddWheelDelta(delta, pt.Properties.IsHorizontalMouseWheel ? ny : nx, Environment.TickCount64);
+        EnsureScrollPumpRunning();
     }
 
     private void EnsureScrollPumpRunning()
@@ -1027,16 +1149,19 @@ public sealed partial class MainWindow : Window
                     return;
                 }
 
-                var cmd = _scrollPlanner.Step(Environment.TickCount64);
+                long now = Environment.TickCount64;
+                var cmd = _scrollPlanner.Step(now);
+                var cmdH = _scrollPlannerH.Step(now);
                 if (cmd.Kind != ScrollActionKind.None)
                 {
                     _ = Controller.ExecuteScrollCommandAsync(cmd);
-                    if (cmd.Kind == ScrollActionKind.BrakeAndRelease)
-                    {
-                        _scrollPumpTimer.Stop();
-                    }
                 }
-                else if (!_scrollPlanner.IsActive)
+                if (cmdH.Kind != ScrollActionKind.None)
+                {
+                    _ = Controller.ExecuteScrollCommandAsync(cmdH with { Horizontal = true });
+                }
+                if (cmd.Kind == ScrollActionKind.None && cmdH.Kind == ScrollActionKind.None &&
+                    !_scrollPlanner.IsActive && !_scrollPlannerH.IsActive)
                 {
                     _scrollPumpTimer.Stop();
                 }
@@ -1052,9 +1177,14 @@ public sealed partial class MainWindow : Window
     {
         _scrollPumpTimer?.Stop();
         var cancelCmd = _scrollPlanner.CancelActive();
+        var cancelCmdH = _scrollPlannerH.CancelActive();
         if (sendRelease && cancelCmd is { } cmd)
         {
             _ = Controller.ExecuteScrollCommandAsync(cmd);
+        }
+        if (sendRelease && cancelCmdH is { } cmdH)
+        {
+            _ = Controller.ExecuteScrollCommandAsync(cmdH with { Horizontal = true });
         }
     }
 
@@ -1234,13 +1364,41 @@ public sealed partial class MainWindow : Window
 
     private void NotificationsListView_ItemClick(object sender, ItemClickEventArgs e)
     {
-        _ = ShowFromTrayAsync();
+        string? bundleId = (e.ClickedItem as NotificationHistoryItem)?.AppIdentifier;
+        ShowFromTrayThenOpen(bundleId);
     }
 
-    private void ShowFromWindowsNotification()
+    // List clicks already happen inside the app: just switch back to the mirror tab so the
+    // launched iPhone app is visible, then launch it on the iPhone itself.
+    private void ShowFromTrayThenOpen(string? bundleId)
     {
         if (_closingStarted) return;
-        _ = ShowFromTrayAsync();
+        if (RootNav.MenuItems.Count > 0)
+        {
+            RootNav.SelectedItem = RootNav.MenuItems[0];
+        }
+        OpenNotificationOnIphone(bundleId);
+    }
+
+    private void ShowFromWindowsNotification(string? bundleId)
+    {
+        if (_closingStarted) return;
+        _ = ShowFromTrayThenOpenAsync(bundleId);
+    }
+
+    private async Task ShowFromTrayThenOpenAsync(string? bundleId)
+    {
+        await ShowFromTrayAsync();
+        OpenNotificationOnIphone(bundleId);
+    }
+
+    private void OpenNotificationOnIphone(string? bundleId)
+    {
+        if (_closingStarted) return;
+        if (Controller.IsConnected && !string.IsNullOrWhiteSpace(bundleId))
+        {
+            _ = Controller.LaunchAppOnIphoneAsync(bundleId);
+        }
     }
 
     private void AutomationOption_Changed(object sender, RoutedEventArgs e)
@@ -1263,12 +1421,10 @@ public sealed partial class MainWindow : Window
 
     private void SaveAutomationPreferencesFromUi(int volumePercent)
     {
-        AutoMuteSpeakerToggle.IsEnabled = AutoForwardAudioToggle.IsOn;
         int vol = Math.Clamp(volumePercent, 0, 100);
         AudioVolumeHeaderText.Text = $"PC Audio Volume: {vol}%";
         Controller.UpdateAutomationSettings(
             AutoForwardAudioToggle.IsOn,
-            AutoMuteSpeakerToggle.IsOn,
             AutoDimScreenToggle.IsOn,
             AutoLockOnStopToggle.IsOn,
             ForwardNotificationsToggle.IsOn,
@@ -1378,6 +1534,11 @@ public sealed partial class MainWindow : Window
             await Controller.ForgetDeviceAsync(udid);
             RefreshUiFromController();
         }
+        catch (Exception ex)
+        {
+            // async void: an uncaught throw here tears down the process.
+            ShowBanner($"Forget device failed: {ex.Message}", IphoneControllerService.InfoBarSeverityKind.Warning);
+        }
         finally
         {
             if (!_closingStarted && ctrl is not null)
@@ -1466,15 +1627,42 @@ public sealed partial class MainWindow : Window
             Controller.NotifyClipboardUpdatedFromWindowHook();
             return _prevWndProc != 0 ? CallWindowProc(_prevWndProc, hWnd, msg, wParam, lParam) : 0;
         }
-        if (msg == WmQueryEndSession || (msg == WmEndSession && wParam != 0))
+        if (msg == WmSize && !_closingStarted && !_exitRequested && !_allowImmediateClose)
         {
-            _exitRequested = true;
-            Controller.ShutdownSynchronouslyOnExit(2200);
+            int size = (int)wParam;
+            if (size == SizeMinimized)
+            {
+                if (!_hideToTrayInProgress)
+                {
+                    _ = Controller.PauseMirrorForMinimizeAsync();
+                }
+            }
+            else
+            {
+                _ = Controller.ResumeMirrorFromMinimizeAsync();
+            }
+        }
+        if (msg == WmQueryEndSession)
+        {
+            // Windows may still cancel the shutdown; just mark intent and let WM_ENDSESSION confirm.
+            return _prevWndProc != 0 ? CallWindowProc(_prevWndProc, hWnd, msg, wParam, lParam) : 1;
+        }
+        if (msg == WmEndSession)
+        {
+            if (wParam != 0)
+            {
+                _exitRequested = true;
+                Controller.ShutdownSynchronouslyOnExit(2200);
+            }
+            else
+            {
+                _exitRequested = false;
+            }
         }
         return _prevWndProc != 0 ? CallWindowProc(_prevWndProc, hWnd, msg, wParam, lParam) : 0;
     }
 
-    private async void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
+    private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         if (_allowImmediateClose || _exitRequested)
         {
@@ -1489,7 +1677,6 @@ public sealed partial class MainWindow : Window
         }
 
         _ = HideToTrayAsync();
-        return;
     }
 
     private async Task HideToTrayAsync()
@@ -1499,6 +1686,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         _hideToTrayInProgress = true;
+        int showGen = Volatile.Read(ref _showFromTrayGeneration);
         try
         {
             await Controller.DisconnectAsync();
@@ -1506,7 +1694,8 @@ public sealed partial class MainWindow : Window
         catch
         {
         }
-        if (_hwnd != 0)
+        // If the user clicked Show while disconnect was running, do not hide over that request.
+        if (_hwnd != 0 && showGen == Volatile.Read(ref _showFromTrayGeneration))
         {
             ShowWindow(_hwnd, 0);
         }
@@ -1516,6 +1705,7 @@ public sealed partial class MainWindow : Window
     public async Task ShowFromTrayAsync()
     {
         if (_closingStarted) return;
+        Interlocked.Increment(ref _showFromTrayGeneration);
         try
         {
             if (_hwnd != 0)
@@ -1530,6 +1720,7 @@ public sealed partial class MainWindow : Window
                 RootNav.SelectedItem = RootNav.MenuItems[0];
             }
             await Controller.ResumeMirrorAsync();
+            await Controller.ResumeMirrorFromMinimizeAsync();
         }
         catch
         {
@@ -1584,7 +1775,7 @@ public sealed partial class MainWindow : Window
                 uID = TrayIconId,
                 uFlags = NifMessage | NifIcon | NifTip,
                 uCallbackMessage = (uint)WmTrayIcon,
-                hIcon = LoadImage(nint.Zero, Path.Combine(AppContext.BaseDirectory, "app.ico"), ImageIcon, 16, 16, LrLoadFromFile),
+                hIcon = _trayIconHandle = LoadImage(nint.Zero, Path.Combine(AppContext.BaseDirectory, "app.ico"), ImageIcon, 16, 16, LrLoadFromFile),
                 szTip = "iPhone Fluent"
             };
             if (Shell_NotifyIcon(NimAdd, ref nid))
@@ -1614,25 +1805,37 @@ public sealed partial class MainWindow : Window
         catch
         {
         }
+        finally
+        {
+            if (_trayIconHandle != nint.Zero)
+            {
+                try { DestroyIcon(_trayIconHandle); } catch { }
+                _trayIconHandle = nint.Zero;
+            }
+        }
+    }
+
+    private void OnVideoSizeChanged((uint Width, uint Height) size)
+    {
+        _landscapeMode = size.Width > size.Height;
+        _reanchorVerifyBudget = 2;
+        FitWindowToVideoAspect();
+        RefreshUiFromController();
     }
 
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
+        _closingStarted = true;
         SetTailscalePollActive(false);
         CancelActiveTrackpadScroll(sendRelease: false);
         UninstallEndSessionHook();
-        if (_allowImmediateClose || _closingStarted)
-        {
-            Controller.ShutdownSynchronouslyOnExit(800);
-            return;
-        }
-
-        _closingStarted = true;
         Controller.StateChanged -= RefreshUiFromController;
         Controller.PreferencesChanged -= LoadTailscalePreferencesToUi;
         Controller.NotificationActivationRequested -= ShowFromWindowsNotification;
+        Controller.VideoSizeChanged -= OnVideoSizeChanged;
         Controller.EnvironmentChecked -= ApplyEnvironmentReport;
         Controller.BannerNotification -= ShowBanner;
-        Controller.ShutdownSynchronouslyOnExit(2200);
+        Controller.ShutdownSynchronouslyOnExit(_allowImmediateClose ? 800 : 2200);
+        _ = Controller.DisposeAsync();
     }
 }

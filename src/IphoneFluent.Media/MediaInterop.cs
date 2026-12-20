@@ -21,9 +21,11 @@ public static class CodecProbe
 
     public static (bool HevcAvailable, bool H264Available) ProbeVideoDecoders()
     {
+        bool started = false;
         try
         {
             MediaFactory.MFStartup(true);
+            started = true;
             bool hevc = HasDecoderForSubtype(MfVideoFormatHevc) || HasDecoderForSubtype(MfVideoFormatHevcEs);
             bool h264 = HasDecoderForSubtype(MfVideoFormatH264) || HasDecoderForSubtype(VideoFormatGuids.H264Es);
             return (hevc, h264);
@@ -31,6 +33,15 @@ public static class CodecProbe
         catch
         {
             return (false, false);
+        }
+        finally
+        {
+            // Balance every successful startup so repeated checks do not leak MF refcounts and a
+            // failed startup never decrements a refcount owned by D3D11VideoPresenter.
+            if (started)
+            {
+                try { MediaFactory.MFShutdown(); } catch { }
+            }
         }
     }
 

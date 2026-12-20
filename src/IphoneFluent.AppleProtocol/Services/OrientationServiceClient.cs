@@ -81,6 +81,10 @@ public sealed class OrientationServiceClient : IAsyncDisposable, IDisposable
         await _rpcLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (Volatile.Read(ref _disposeStarted) != 0)
+            {
+                throw new ObjectDisposedException(nameof(OrientationServiceClient));
+            }
             PlistValue reply;
             try
             {
@@ -112,7 +116,7 @@ public sealed class OrientationServiceClient : IAsyncDisposable, IDisposable
 
     private async Task ReopenXpcLockedAsync(CancellationToken ct)
     {
-        if (_session is null)
+        if (_session is null || Volatile.Read(ref _disposeStarted) != 0)
         {
             return;
         }

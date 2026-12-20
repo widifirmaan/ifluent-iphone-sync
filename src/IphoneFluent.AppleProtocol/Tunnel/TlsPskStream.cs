@@ -40,6 +40,8 @@ public sealed class TlsPskStream : Stream
     private readonly byte[] _serverWriteKey;
     private readonly byte[] _clientWriteIv;
     private readonly byte[] _serverWriteIv;
+    private readonly AesGcm? _clientAesGcm;
+    private readonly AesGcm? _serverAesGcm;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _readLock = new(1, 1);
 
@@ -70,6 +72,11 @@ public sealed class TlsPskStream : Stream
         _clientWriteIv = clientWriteIv;
         _serverWriteIv = serverWriteIv;
         _readSeq = serverReadSeq;
+        if (suite == TlsPskCipherSuite.Aes128GcmSha256)
+        {
+            _clientAesGcm = new AesGcm(clientWriteKey, 16);
+            _serverAesGcm = new AesGcm(serverWriteKey, 16);
+        }
     }
 
     public static async Task<TlsPskStream> AuthenticateAsClientAsync(
@@ -84,7 +91,6 @@ public sealed class TlsPskStream : Stream
         byte[] serverRandom = new byte[32];
         ushort selectedSuiteRaw = 0;
         var transcript = new List<byte>();
-
         // 1. ClientHello offering 0x00A8 (AES-128-GCM-SHA256, iOS default), 0x00AF, and 0x008C
         byte[] chBody =
         [
@@ -102,7 +108,11 @@ public sealed class TlsPskStream : Stream
         await stream.WriteAsync(MakeRecord(ContentHandshake, ch), ct).ConfigureAwait(false);
         await stream.FlushAsync(ct).ConfigureAwait(false);
 
-        // 2. Read ServerHello + optional ServerKeyExchange + ServerHelloDone
+        // 2. Read ServerHello + optional ServerKeyExchange + ServerHelloDone.
+        // A fragmented handshake may span multiple TLS records; accumulate bytes until the
+        // ServerHelloDone message is complete instead of rejecting records whose first message
+        // is only partially present.
+        var handshakeBuf = new List<byte>();
         while (true)
         {
             var (ctType, payload) = await ReadRecordAsync(stream, ct).ConfigureAwait(false);
@@ -117,23 +127,23 @@ public sealed class TlsPskStream : Stream
                 throw new IOException($"Expected TLS handshake record, got 0x{ctType:X2}.");
             }
 
-            transcript.AddRange(payload);
-
+            handshakeBuf.AddRange(payload);
+            byte[] hs = handshakeBuf.ToArray();
             int pos = 0;
             bool sawServerHelloDone = false;
-            while (pos + 4 <= payload.Length)
+            while (pos + 4 <= hs.Length)
             {
-                byte msgType = payload[pos];
-                int msgLen = (payload[pos + 1] << 16) | (payload[pos + 2] << 8) | payload[pos + 3];
-                if (pos + 4 + msgLen > payload.Length) break;
+                byte msgType = hs[pos];
+                int msgLen = (hs[pos + 1] << 16) | (hs[pos + 2] << 8) | hs[pos + 3];
+                if (pos + 4 + msgLen > hs.Length) break;
 
                 if (msgType == HsServerHello && msgLen >= 35)
                 {
-                    Buffer.BlockCopy(payload, pos + 6, serverRandom, 0, 32);
-                    int sidLen = payload[pos + 38];
+                    Buffer.BlockCopy(hs, pos + 6, serverRandom, 0, 32);
+                    int sidLen = hs[pos + 38];
                     if (pos + 39 + sidLen + 2 <= pos + 4 + msgLen)
                     {
-                        selectedSuiteRaw = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(pos + 39 + sidLen, 2));
+                        selectedSuiteRaw = BinaryPrimitives.ReadUInt16BigEndian(hs.AsSpan(pos + 39 + sidLen, 2));
                     }
                 }
                 else if (msgType == HsServerHelloDone && msgLen == 0)
@@ -144,7 +154,11 @@ public sealed class TlsPskStream : Stream
                 pos += 4 + msgLen;
             }
 
-            if (sawServerHelloDone) break;
+            if (sawServerHelloDone)
+            {
+                transcript.AddRange(hs.AsSpan(0, pos));
+                break;
+            }
         }
 
         if (selectedSuiteRaw is not ((ushort)TlsPskCipherSuite.Aes128GcmSha256
@@ -202,7 +216,7 @@ public sealed class TlsPskStream : Stream
         byte[] finishedMsg = MakeHandshake(HsFinished, clientVerify);
         transcript.AddRange(finishedMsg);
 
-        byte[] encFinished = EncryptRecord(clientWriteKey, clientWriteIv, clientMacKey, 0, ContentHandshake, finishedMsg, suite);
+        byte[] encFinished = EncryptRecord(clientWriteKey, clientWriteIv, clientMacKey, 0, ContentHandshake, finishedMsg, suite, null);
         await stream.WriteAsync(MakeRecord(ContentHandshake, encFinished), ct).ConfigureAwait(false);
         await stream.FlushAsync(ct).ConfigureAwait(false);
 
@@ -225,7 +239,7 @@ public sealed class TlsPskStream : Stream
             }
             if (ctType is ContentHandshake or ContentApplicationData)
             {
-                byte[] plain = DecryptRecord(serverWriteKey, serverWriteIv, serverMacKey, serverSeq, ContentHandshake, payload, suite);
+                byte[] plain = DecryptRecord(serverWriteKey, serverWriteIv, serverMacKey, serverSeq, ContentHandshake, payload, suite, null);
                 serverSeq++;
                 if (plain.Length == 4 + expectedServerVerify.Length && plain[0] == HsFinished)
                 {
@@ -258,7 +272,8 @@ public sealed class TlsPskStream : Stream
                     _writeSeq++,
                     ContentApplicationData,
                     data.Slice(pos, take).Span,
-                    _suite);
+                    _suite,
+                    _clientAesGcm);
                 await _inner.WriteAsync(MakeRecord(ContentApplicationData, enc), ct).ConfigureAwait(false);
                 pos += take;
             }
@@ -314,15 +329,20 @@ public sealed class TlsPskStream : Stream
 
                 if (ctType == ContentAlert)
                 {
-                    if (payload.Length >= 2 && payload[1] == 0) return 0; // close_notify
-                    throw new IOException($"TLS-PSK alert received during data transfer (desc={(payload.Length > 1 ? payload[1] : 0)}).");
+                    // After ChangeCipherSpec, TLS 1.2 alert records are encrypted like application data.
+                    byte[] alertPlain = DecryptRecord(
+                        _serverWriteKey, _serverWriteIv, _serverMacKey, _readSeq,
+                        ContentAlert, payload, _suite, _serverAesGcm);
+                    _readSeq++;
+                    if (alertPlain.Length >= 2 && alertPlain[1] == 0) return 0; // close_notify
+                    throw new IOException($"TLS-PSK alert received during data transfer (desc={(alertPlain.Length > 1 ? alertPlain[1] : 0)}).");
                 }
                 if (ctType != ContentApplicationData)
                 {
                     throw new IOException($"Expected TLS ApplicationData (0x17), got 0x{ctType:X2}.");
                 }
 
-                byte[] plain = DecryptRecord(_serverWriteKey, _serverWriteIv, _serverMacKey, _readSeq++, ContentApplicationData, payload, _suite);
+                byte[] plain = DecryptRecord(_serverWriteKey, _serverWriteIv, _serverMacKey, _readSeq++, ContentApplicationData, payload, _suite, _serverAesGcm);
                 _decryptedBuffer.AddRange(plain);
             }
 
@@ -470,7 +490,8 @@ public sealed class TlsPskStream : Stream
         ulong seq,
         byte contentType,
         ReadOnlySpan<byte> plaintext,
-        TlsPskCipherSuite suite)
+        TlsPskCipherSuite suite,
+        AesGcm? aesGcm)
     {
         if (suite == TlsPskCipherSuite.Aes128GcmSha256)
         {
@@ -487,8 +508,15 @@ public sealed class TlsPskStream : Stream
 
             byte[] output = new byte[8 + plaintext.Length + 16];
             nonce[4..].CopyTo(output.AsSpan(0, 8));
-            using var aesGcm = new AesGcm(writeKey, 16);
-            aesGcm.Encrypt(nonce, plaintext, output.AsSpan(8, plaintext.Length), output.AsSpan(8 + plaintext.Length, 16), aad);
+            if (aesGcm is null)
+            {
+                using var oneShot = new AesGcm(writeKey, 16);
+                oneShot.Encrypt(nonce, plaintext, output.AsSpan(8, plaintext.Length), output.AsSpan(8 + plaintext.Length, 16), aad);
+            }
+            else
+            {
+                aesGcm.Encrypt(nonce, plaintext, output.AsSpan(8, plaintext.Length), output.AsSpan(8 + plaintext.Length, 16), aad);
+            }
             return output;
         }
 
@@ -521,7 +549,8 @@ public sealed class TlsPskStream : Stream
         ulong seq,
         byte contentType,
         byte[] encrypted,
-        TlsPskCipherSuite suite)
+        TlsPskCipherSuite suite,
+        AesGcm? aesGcm)
     {
         if (suite == TlsPskCipherSuite.Aes128GcmSha256)
         {
@@ -543,8 +572,15 @@ public sealed class TlsPskStream : Stream
             BinaryPrimitives.WriteUInt16BigEndian(aad[11..], (ushort)ctLen);
 
             byte[] gcmPlain = new byte[ctLen];
-            using var aesGcm = new AesGcm(readKey, 16);
-            aesGcm.Decrypt(nonce, encrypted.AsSpan(8, ctLen), encrypted.AsSpan(encrypted.Length - 16, 16), gcmPlain, aad);
+            if (aesGcm is null)
+            {
+                using var oneShot = new AesGcm(readKey, 16);
+                oneShot.Decrypt(nonce, encrypted.AsSpan(8, ctLen), encrypted.AsSpan(encrypted.Length - 16, 16), gcmPlain, aad);
+            }
+            else
+            {
+                aesGcm.Decrypt(nonce, encrypted.AsSpan(8, ctLen), encrypted.AsSpan(encrypted.Length - 16, 16), gcmPlain, aad);
+            }
             return gcmPlain;
         }
 
@@ -601,10 +637,13 @@ public sealed class TlsPskStream : Stream
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
 
+    private bool _disposedResources;
+
     protected override void Dispose(bool disposing)
     {
         if (disposing && Interlocked.Exchange(ref _disposeStarted, 1) == 0)
         {
+            DisposeCryptoResources();
             _inner.Dispose();
         }
         base.Dispose(disposing);
@@ -614,8 +653,17 @@ public sealed class TlsPskStream : Stream
     {
         if (Interlocked.Exchange(ref _disposeStarted, 1) == 0)
         {
+            DisposeCryptoResources();
             await _inner.DisposeAsync().ConfigureAwait(false);
         }
         await base.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private void DisposeCryptoResources()
+    {
+        if (_disposedResources) return;
+        _disposedResources = true;
+        _clientAesGcm?.Dispose();
+        _serverAesGcm?.Dispose();
     }
 }

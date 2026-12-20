@@ -63,6 +63,7 @@ public static class MdnsDiscovery
         }
 
         var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
         foreach (var batch in results)
         {
             foreach (var ep in batch)
@@ -116,6 +117,7 @@ public static class MdnsDiscovery
             expectedAltIrk,
             dummyCts,
             forceEndpointIp: peerIp).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
 
         var discovered = new List<MdnsDiscoveredEndpoint>();
         var dedup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -207,7 +209,7 @@ public static class MdnsDiscovery
         int totalRr = anCount + nsCount + arCount;
         var srvRecords = new Dictionary<string, (ushort Port, string Target)>(StringComparer.OrdinalIgnoreCase);
         var txtRecords = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
-        var hostIpv4s = new Dictionary<string, IPAddress>(StringComparer.OrdinalIgnoreCase);
+        var hostIpv4s = new Dictionary<string, List<IPAddress>>(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < totalRr && offset < packet.Length; i++)
         {
@@ -230,7 +232,7 @@ public static class MdnsDiscovery
                         offset += 4; // priority + weight
                         ushort port = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(offset, 2));
                         offset += 2;
-                        string target = ReadDnsName(packet, ref offset);
+                        string target = ReadDnsName(packet, ref offset, rdataEnd);
                         if (port > 0)
                         {
                             srvRecords[rrName] = (port, target);
@@ -249,7 +251,12 @@ public static class MdnsDiscovery
                 case 1: // A
                     if (rdLen == 4)
                     {
-                        hostIpv4s[rrName] = new IPAddress(packet.AsSpan(offset, 4));
+                        if (!hostIpv4s.TryGetValue(rrName, out var list))
+                        {
+                            list = [];
+                            hostIpv4s[rrName] = list;
+                        }
+                        list.Add(new IPAddress(packet.AsSpan(offset, 4)));
                     }
                     break;
             }
@@ -260,7 +267,6 @@ public static class MdnsDiscovery
         var result = new List<MdnsDiscoveredEndpoint>(srvRecords.Count);
         foreach (var (instanceName, (port, target)) in srvRecords)
         {
-            IPAddress ip = forceEndpointIp ?? (hostIpv4s.TryGetValue(target, out var mapped) ? mapped : senderIp);
             txtRecords.TryGetValue(instanceName, out var txt);
 
             string? identifier = txt is not null && txt.TryGetValue("identifier", out var id) ? id : null;
@@ -268,7 +274,28 @@ public static class MdnsDiscovery
             string? model = txt is not null && txt.TryGetValue("model", out var mdl) ? mdl : null;
             string? name = txt is not null && txt.TryGetValue("name", out var nm) ? nm : null;
 
-            result.Add(new MdnsDiscoveredEndpoint(ip, port, instanceName, target, identifier, authTag, model, name));
+            if (forceEndpointIp is not null)
+            {
+                result.Add(new MdnsDiscoveredEndpoint(forceEndpointIp, port, instanceName, target, identifier, authTag, model, name));
+                continue;
+            }
+
+            // A host can publish several A records (e.g. Wi-Fi plus a second interface). Prefer the
+            // address on the responder's subnet, then emit the rest as fallbacks so a stale or
+            // unreachable first record does not hide the working one.
+            if (!hostIpv4s.TryGetValue(target, out var mapped) || mapped.Count == 0)
+            {
+                result.Add(new MdnsDiscoveredEndpoint(senderIp, port, instanceName, target, identifier, authTag, model, name));
+                continue;
+            }
+
+            IEnumerable<IPAddress> ordered = mapped
+                .OrderByDescending(ip => SameSubnet24(ip, senderIp))
+                .ThenBy(ip => ip.Equals(senderIp) ? 0 : 1);
+            foreach (IPAddress ip in ordered)
+            {
+                result.Add(new MdnsDiscoveredEndpoint(ip, port, instanceName, target, identifier, authTag, model, name));
+            }
         }
         return result;
     }
@@ -424,14 +451,26 @@ public static class MdnsDiscovery
         return dict;
     }
 
-    private static string ReadDnsName(byte[] packet, ref int offset)
+    private static bool SameSubnet24(IPAddress a, IPAddress b)
     {
+        if (a.AddressFamily != AddressFamily.InterNetwork || b.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+        byte[] x = a.GetAddressBytes();
+        byte[] y = b.GetAddressBytes();
+        return x[0] == y[0] && x[1] == y[1] && x[2] == y[2];
+    }
+
+    private static string ReadDnsName(byte[] packet, ref int offset, int? limit = null)
+    {
+        int end = limit ?? packet.Length;
         var labels = new List<string>();
         int current = offset;
         bool jumped = false;
         int safety = 0;
 
-        while (current < packet.Length && safety++ < 64)
+        while (current < end && safety++ < 64)
         {
             byte len = packet[current];
             if (len == 0)
@@ -442,16 +481,17 @@ public static class MdnsDiscovery
             }
             if ((len & 0xC0) == 0xC0)
             {
-                if (current + 1 >= packet.Length) break;
+                if (current + 1 >= end) break;
                 int ptr = ((len & 0x3F) << 8) | packet[current + 1];
                 if (!jumped) offset = current + 2;
                 jumped = true;
                 current = ptr;
+                end = packet.Length;
                 continue;
             }
 
             current++;
-            if (current + len > packet.Length) break;
+            if (current + len > end) break;
             labels.Add(Encoding.UTF8.GetString(packet, current, len));
             current += len;
             if (!jumped) offset = current;

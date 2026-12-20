@@ -13,9 +13,14 @@ public static class PlistCodec
 {
     private static readonly DateTimeOffset AppleEpoch = new(2001, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly byte[] BinaryMagic = "bplist00"u8.ToArray();
+    private static readonly byte[] Utf8Bom = [0xEF, 0xBB, 0xBF];
 
     public static PlistValue Parse(ReadOnlySpan<byte> bytes)
     {
+        if (bytes.StartsWith(Utf8Bom))
+        {
+            bytes = bytes[Utf8Bom.Length..];
+        }
         if (bytes.Length >= 8 && bytes[..8].SequenceEqual(BinaryMagic))
         {
             return ParseBinary(bytes);
@@ -28,6 +33,10 @@ public static class PlistCodec
 
     public static PlistValue ParseXml(string xml)
     {
+        if (xml.Length > 0 && xml[0] == '\uFEFF')
+        {
+            xml = xml[1..];
+        }
         var settings = new XmlReaderSettings
         {
             DtdProcessing = DtdProcessing.Ignore,
@@ -60,7 +69,7 @@ public static class PlistCodec
         // Collect in deterministic DFS order; deduplicate identical scalars, keep collections distinct.
         var flatList = new List<PlistValue>();
         var scalarMap = new Dictionary<PlistValue, int>();
-        var nodeIndex = new Dictionary<object, int>();
+        var nodeIndex = new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
 
         int CollectFlat(PlistValue val)
         {
@@ -227,7 +236,7 @@ public static class PlistCodec
                 {
                     0x08 => PlistValue.Boolean(false),
                     0x09 => PlistValue.Boolean(true),
-                    _ => PlistValue.String(string.Empty)
+                    _ => throw new FormatException($"Unsupported bplist marker 0x{marker:X2}.")
                 },
                 0x1 => ReadBinaryInt(bytes, off, low),
                 0x2 => ReadBinaryReal(bytes, off, low),
@@ -292,13 +301,13 @@ public static class PlistCodec
         {
             ulong hi = ReadBigEndianUInt(ReadBinarySlice(bytes, off + 1, 8));
             ulong lo = ReadBigEndianUInt(ReadBinarySlice(bytes, off + 9, 8));
-            if (hi == 0 && lo > long.MaxValue)
+            if (hi != 0)
             {
-                return PlistValue.UInteger(lo);
+                throw new FormatException("Binary plist 128-bit integer exceeds supported range.");
             }
-            return hi == 0 && lo <= long.MaxValue
+            return lo <= long.MaxValue
                 ? PlistValue.Integer((long)lo)
-                : PlistValue.Integer(unchecked((long)lo));
+                : PlistValue.UInteger(lo);
         }
         ulong raw = ReadBigEndianUInt(ReadBinarySlice(bytes, off + 1, byteCount));
         if (byteCount == 8 && (raw & (1UL << 63)) != 0)
@@ -579,6 +588,10 @@ public static class PlistCodec
         {
             if (child.Name.LocalName == "key")
             {
+                if (pendingKey is not null)
+                {
+                    throw new FormatException("XML plist contains a key without a value.");
+                }
                 pendingKey = child.Value;
             }
             else if (pendingKey is not null)
@@ -586,6 +599,10 @@ public static class PlistCodec
                 dict[pendingKey] = ReadXmlNode(child, depth);
                 pendingKey = null;
             }
+        }
+        if (pendingKey is not null)
+        {
+            throw new FormatException("XML plist contains a trailing key without a value.");
         }
         return PlistValue.Dict(dict);
     }

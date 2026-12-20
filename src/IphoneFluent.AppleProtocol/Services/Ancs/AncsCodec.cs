@@ -402,18 +402,34 @@ public sealed class AncsDataSourceAssembler
                 return entry.AttrCount;
             }
         }
+        // No record for this UID (e.g. request was enqueued before a reconnect reset). Attribute
+        // framing has no terminator, so we must assume a count; 5 is the no-action-label default.
         return 5;
     }
 
     private void ConsumeExpectedAttrCount(uint uid)
     {
+        // Remove only this UID's request; other in-flight requests must stay queued or their
+        // responses get parsed with the wrong attribute count and desync the stream.
+        if (_pendingNotifRequests.Count == 0)
+        {
+            return;
+        }
+        var kept = new Queue<(uint Uid, int AttrCount)>(_pendingNotifRequests.Count);
+        bool removed = false;
         while (_pendingNotifRequests.Count > 0)
         {
             var head = _pendingNotifRequests.Dequeue();
-            if (head.Uid == uid)
+            if (!removed && head.Uid == uid)
             {
-                return;
+                removed = true;
+                continue;
             }
+            kept.Enqueue(head);
+        }
+        while (kept.Count > 0)
+        {
+            _pendingNotifRequests.Enqueue(kept.Dequeue());
         }
     }
 

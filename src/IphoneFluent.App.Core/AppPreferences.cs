@@ -9,7 +9,6 @@ public sealed record AppPreferencesData
     public bool PreferTailscaleOverLan { get; init; }
     public string? DefaultTailscaleIp { get; init; }
     public bool AutoForwardAudioOnConnect { get; init; } = true;
-    public bool AutoMuteIphoneSpeakerOnForward { get; init; } = true;
     public bool AutoDimScreenOnConnect { get; init; } = false;
     public bool AutoLockScreenOnStop { get; init; } = true;
     public bool ForwardNotificationsToWindows { get; init; } = true;
@@ -26,6 +25,7 @@ public sealed class AppPreferencesStore : IDisposable
     private const int SaveDebounceMs = 250;
     private readonly string _settingsPath;
     private readonly object _sync = new();
+    private readonly object _ioSync = new();
     private readonly Timer _saveTimer;
     private AppPreferencesData _current;
     private bool _dirty;
@@ -57,27 +57,52 @@ public sealed class AppPreferencesStore : IDisposable
     {
         lock (_sync)
         {
+            if (_disposed)
+            {
+                return;
+            }
             _current = transform(_current);
             _dirty = true;
-        }
-        try
-        {
-            _saveTimer.Change(SaveDebounceMs, Timeout.Infinite);
-        }
-        catch (ObjectDisposedException)
-        {
+            try
+            {
+                _saveTimer.Change(SaveDebounceMs, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 
     public AppPreferencesData ResetToDefaults()
     {
-        AppPreferencesData defaults;
+        AppPreferencesData defaults = new();
+        AppPreferencesData snapshot;
+        bool saved;
+        lock (_ioSync)
+        {
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    return defaults;
+                }
+                _current = defaults;
+                _dirty = true;
+            }
+            // Preserve a concurrent Update that landed after the reset was staged.
+            lock (_sync) snapshot = _current;
+            saved = SaveSnapshotLocked(snapshot);
+        }
         lock (_sync)
         {
-            _current = new AppPreferencesData();
-            _dirty = true;
-            defaults = _current;
-            SaveCurrentLockedSafe();
+            if (saved && ReferenceEquals(snapshot, _current))
+            {
+                _dirty = false;
+            }
+            else if (!saved)
+            {
+                try { _saveTimer.Change(2000, Timeout.Infinite); } catch (ObjectDisposedException) { }
+            }
         }
         return defaults;
     }
@@ -85,57 +110,109 @@ public sealed class AppPreferencesStore : IDisposable
     /// <summary>Writes any pending change immediately.</summary>
     public void Flush()
     {
-        lock (_sync)
+        AppPreferencesData snapshot;
+        bool saved;
+        lock (_ioSync)
         {
-            SaveCurrentLockedSafe();
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                snapshot = _current;
+            }
+            saved = SaveSnapshotLocked(snapshot);
+        }
+        if (saved)
+        {
+            lock (_sync)
+            {
+                if (ReferenceEquals(snapshot, _current))
+                {
+                    _dirty = false;
+                }
+            }
         }
     }
 
     private void SaveIfDirty()
     {
-        lock (_sync)
+        AppPreferencesData snapshot;
+        bool saved;
+        lock (_ioSync)
         {
-            if (!_dirty)
+            lock (_sync)
             {
-                return;
+                if (!_dirty)
+                {
+                    return;
+                }
+                snapshot = _current;
             }
-            SaveCurrentLockedSafe();
+            // Serialize + write outside _sync: UI thread reads Current under _sync, and holding
+            // _ioSync across snapshot+write stops an older write from overwriting a newer file.
+            saved = SaveSnapshotLocked(snapshot);
+        }
+        if (saved)
+        {
+            lock (_sync)
+            {
+                if (ReferenceEquals(snapshot, _current))
+                {
+                    _dirty = false;
+                }
+            }
+        }
+        else
+        {
+            // Disk failure: keep dirty and retry after the debounce window.
+            try { _saveTimer.Change(2000, Timeout.Infinite); } catch (ObjectDisposedException) { }
         }
     }
 
-    private void SaveCurrentLocked()
+    private bool SaveSnapshot(AppPreferencesData data)
     {
-        string tmp = _settingsPath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(_current, JsonOptions), Encoding.UTF8);
-        File.Move(tmp, _settingsPath, overwrite: true);
+        lock (_ioSync)
+        {
+            return SaveSnapshotLocked(data);
+        }
     }
 
-    private void SaveCurrentLockedSafe()
+    private bool SaveSnapshotLocked(AppPreferencesData data)
     {
         try
         {
-            SaveCurrentLocked();
-            _dirty = false;
+            string tmp = _settingsPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(data, JsonOptions), Encoding.UTF8);
+            File.Move(tmp, _settingsPath, overwrite: true);
+            return true;
         }
         catch
         {
+            return false;
         }
     }
 
     public void Dispose()
     {
-        if (_disposed)
-        {
-            return;
-        }
-        _disposed = true;
-        try { _saveTimer.Dispose(); } catch { }
+        AppPreferencesData snapshot;
+        bool dirty;
         lock (_sync)
         {
-            if (_dirty)
+            if (_disposed)
             {
-                SaveCurrentLockedSafe();
+                return;
             }
+            _disposed = true;
+            try { _saveTimer.Dispose(); } catch { }
+            snapshot = _current;
+            dirty = _dirty;
+            _dirty = false;
+        }
+        if (dirty)
+        {
+            SaveSnapshot(snapshot);
         }
     }
 

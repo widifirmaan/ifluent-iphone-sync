@@ -4,36 +4,10 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:svc="using:IphoneFluent.App.Services"
+    xmlns:ctrl="using:IphoneFluent.App.Controls"
     Title="iPhone Fluent Controller">
 
     <Grid x:Name="RootGrid" PreviewKeyDown="RootGrid_PreviewKeyDown" PreviewKeyUp="RootGrid_PreviewKeyUp">
-        <Grid.Resources>
-            <Style x:Key="ModalCardStyle" TargetType="Border">
-                <Setter Property="MaxWidth" Value="420" />
-                <Setter Property="Padding" Value="28" />
-                <Setter Property="CornerRadius" Value="14" />
-                <Setter Property="HorizontalAlignment" Value="Center" />
-                <Setter Property="VerticalAlignment" Value="Center" />
-                <Setter Property="Background" Value="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}" />
-                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
-                <Setter Property="BorderThickness" Value="1" />
-            </Style>
-            <Style x:Key="ModalIconStyle" TargetType="FontIcon">
-                <Setter Property="FontSize" Value="36" />
-                <Setter Property="HorizontalAlignment" Value="Center" />
-                <Setter Property="Foreground" Value="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-            </Style>
-            <Style x:Key="ModalTitleStyle" TargetType="TextBlock" BasedOn="{StaticResource SubtitleTextBlockStyle}">
-                <Setter Property="HorizontalAlignment" Value="Center" />
-                <Setter Property="TextAlignment" Value="Center" />
-                <Setter Property="TextWrapping" Value="Wrap" />
-            </Style>
-            <Style x:Key="ModalSubtitleStyle" TargetType="TextBlock">
-                <Setter Property="Opacity" Value="0.82" />
-                <Setter Property="TextWrapping" Value="Wrap" />
-                <Setter Property="TextAlignment" Value="Center" />
-            </Style>
-        </Grid.Resources>
         <Grid.RowDefinitions>
             <RowDefinition Height="32" />
             <RowDefinition Height="*" />
@@ -111,131 +85,22 @@
                                 Background="#8A0B0D12"
                                 Visibility="Visible"
                                 IsHitTestVisible="False">
-                                <Border
-                                    x:Name="LockedPrivacyBadge"
-                                    Style="{StaticResource ModalCardStyle}"
-                                    Visibility="Collapsed">
-                                    <StackPanel Spacing="6" HorizontalAlignment="Center">
-                                        <FontIcon Glyph="&#xE72E;" Style="{StaticResource ModalIconStyle}" />
-                                        <TextBlock x:Name="LockedPrivacyTitleText" Text="iPhone Locked" Style="{StaticResource ModalTitleStyle}" />
-                                        <TextBlock x:Name="LockedPrivacySubtitleText" Text="Screen blurred for privacy. Click Unlock below to resume." Style="{StaticResource ModalSubtitleStyle}" FontSize="12" />
-                                    </StackPanel>
-                                </Border>
+                                <ctrl:CenterModal
+                                    x:Name="LockedPrivacyModal"
+                                    Visibility="Collapsed" />
                             </Border>
 
-                            <!-- Large Clipboard File Transfer Progress HUD -->
-                            <Border
-                                x:Name="ClipboardTransferOverlay"
-                                Style="{StaticResource ModalCardStyle}"
-                                Margin="16,0,16,18"
-                                Padding="28"
-                                MaxWidth="420"
-                                VerticalAlignment="Bottom"
+                            <!-- Clipboard Transfer Modal (centered, shared CenterModal) -->
+                            <ctrl:CenterModal
+                                x:Name="ClipboardTransferModal"
                                 Visibility="Collapsed"
                                 IsHitTestVisible="False"
-                                Canvas.ZIndex="80">
-                                <StackPanel Spacing="6" MinWidth="240">
-                                    <Grid ColumnSpacing="8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock
-                                            x:Name="ClipboardTransferTitleText"
-                                            Text="Syncing Clipboard"
-                                            Style="{StaticResource ModalTitleStyle}"
-                                            TextTrimming="CharacterEllipsis" />
-                                        <TextBlock
-                                            x:Name="ClipboardTransferPercentText"
-                                            Grid.Column="1"
-                                            Text="0%"
-                                            Style="{StaticResource ModalSubtitleStyle}" />
-                                    </Grid>
-                                    <ProgressBar
-                                        x:Name="ClipboardTransferProgressBar"
-                                        Minimum="0"
-                                        Maximum="100"
-                                        Value="0" />
-                                    <TextBlock
-                                        x:Name="ClipboardTransferDetailText"
-                                        Text=""
-                                        Style="{StaticResource ModalSubtitleStyle}"
-                                        TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
-                            </Border>
+                                Canvas.ZIndex="80" />
 
-                            <!-- Disconnected / Provisioning Overlay Card -->
-                            <Border
-                                x:Name="MirrorEmptyOverlay"
-                                Style="{StaticResource ModalCardStyle}">
-                                <StackPanel Spacing="12">
-                                    <FontIcon
-                                        Glyph="&#xE8EA;"
-                                        Style="{StaticResource ModalIconStyle}" />
-                                    <TextBlock
-                                        x:Name="OverlayTitleText"
-                                        Text="iPhone Disconnected"
-                                        Style="{StaticResource ModalTitleStyle}" />
-                                    <TextBlock
-                                        x:Name="OverlaySubtitleText"
-                                        Text=""
-                                        Visibility="Collapsed"
-                                        Style="{StaticResource ModalSubtitleStyle}" />
-                                    <ProgressBar
-                                        x:Name="OverlayProgressBar"
-                                        Minimum="0"
-                                        Maximum="100"
-                                        Value="0"
-                                        IsIndeterminate="False"
-                                        Visibility="Collapsed" />
-                                    <Button
-                                        x:Name="OverlayConnectWifiBtn"
-                                        Content="Reconnect"
-                                        Style="{StaticResource AccentButtonStyle}"
-                                        HorizontalAlignment="Center"
-                                        Visibility="Collapsed"
-                                        Click="OverlayConnectWifiBtn_Click" />
-                                </StackPanel>
-                            </Border>
+                            <!-- Disconnected / Provisioning Modal (centered, shared CenterModal) -->
+                            <ctrl:CenterModal
+                                x:Name="ConnectionModal" />
 
-                            <!-- Screen-Scoped Center Modal Popup for Alerts & Connection Notices -->
-                            <Grid
-                                x:Name="CenterAlertOverlay"
-                                Visibility="Collapsed"
-                                Background="#88000000"
-                                CornerRadius="12"
-                                Canvas.ZIndex="100">
-                                <Border
-                                    Margin="18"
-                                    Style="{StaticResource ModalCardStyle}">
-                                    <StackPanel Spacing="12">
-                                        <FontIcon
-                                            x:Name="CenterAlertIcon"
-                                            Glyph="&#xE7BA;"
-                                            Style="{StaticResource ModalIconStyle}" />
-                                        <TextBlock
-                                            x:Name="CenterAlertTitleText"
-                                            Text="Alert"
-                                            Style="{StaticResource ModalTitleStyle}" />
-                                        <TextBlock
-                                            x:Name="CenterAlertMessageText"
-                                            Text=""
-                                            Style="{StaticResource ModalSubtitleStyle}" />
-                                        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center" Margin="0,4,0,0">
-                                            <Button
-                                                x:Name="CenterAlertActionBtn"
-                                                Content="Open Store"
-                                                Visibility="Collapsed"
-                                                Click="CenterAlertActionBtn_Click" />
-                                            <Button
-                                                x:Name="CenterAlertCloseBtn"
-                                                Content="OK"
-                                                Style="{StaticResource AccentButtonStyle}"
-                                                Click="CenterAlertCloseBtn_Click" />
-                                        </StackPanel>
-                                    </StackPanel>
-                                </Border>
-                            </Grid>
                         </Grid>
                     </Border>
 
@@ -588,11 +453,6 @@
                                     Toggled="AutomationOption_Changed" />
 
                                 <ToggleSwitch
-                                    x:Name="AutoMuteSpeakerToggle"
-                                    Header="Silence iPhone physical speaker while audio forwards to PC (restore on stop)"
-                                    Toggled="AutomationOption_Changed" />
-
-                                <ToggleSwitch
                                     x:Name="AutoDimScreenToggle"
                                     Header="Auto-dim iPhone screen when connected (undim on stop/close)"
                                     Toggled="AutomationOption_Changed" />
@@ -735,5 +595,22 @@
 
             </Grid>
         </NavigationView>
+
+        <!-- Window-scoped modal host: visible on every page, not only while Mirror is showing. -->
+        <ctrl:CenterModal
+            x:Name="CenterAlertModal"
+            Grid.Row="1"
+            Visibility="Collapsed"
+            Canvas.ZIndex="100" />
+
+        <!-- Non-blocking status strip for Success/Info feedback; never a modal. -->
+        <InfoBar
+            x:Name="StatusInfoBar"
+            Grid.Row="1"
+            IsOpen="False"
+            IsClosable="True"
+            VerticalAlignment="Bottom"
+            Margin="12"
+            Canvas.ZIndex="90" />
     </Grid>
 </Window>

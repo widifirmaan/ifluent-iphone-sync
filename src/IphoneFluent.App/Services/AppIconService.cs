@@ -20,10 +20,15 @@ public sealed class AppIconService
 
     // Bundle ids tried without a store entry in this session, so we do not retry every row.
     private static readonly ConcurrentDictionary<string, byte> NoIcon = new(StringComparer.OrdinalIgnoreCase);
-    // Bundle ids with a fetch already running, so concurrent rows share one download.
-    private static readonly ConcurrentDictionary<string, byte> InFlight = new(StringComparer.OrdinalIgnoreCase);
+    // Bundle ids with a fetch already running, so concurrent rows share one download and fan out callbacks.
+    private static readonly ConcurrentDictionary<string, List<Action<string>>> InFlight = new(StringComparer.OrdinalIgnoreCase);
+    // Bundle ids whose last fetch failed transiently; retried only after a cooldown.
+    private static readonly ConcurrentDictionary<string, long> FailedUntilTickMs = new(StringComparer.OrdinalIgnoreCase);
+    private const long RetryCooldownMs = 5 * 60_000;
 
     private readonly string _cacheDir;
+
+    private const int MaxCachedIcons = 400;
 
     public AppIconService(string? baseDirectory = null)
     {
@@ -32,6 +37,30 @@ public sealed class AppIconService
             "IphoneFluent");
         _cacheDir = Path.Combine(root, "appicons");
         Directory.CreateDirectory(_cacheDir);
+        PruneCache();
+    }
+
+    /// <summary>
+    /// Keeps the icon cache bounded: one PNG per installed app is small, but uninstalled apps
+    /// and store churn accumulate files forever otherwise.
+    /// </summary>
+    private void PruneCache()
+    {
+        try
+        {
+            var files = new DirectoryInfo(_cacheDir).GetFiles("*.png");
+            if (files.Length <= MaxCachedIcons)
+            {
+                return;
+            }
+            foreach (var file in files.OrderBy(f => f.LastWriteTimeUtc).Take(files.Length - MaxCachedIcons))
+            {
+                try { file.Delete(); } catch { }
+            }
+        }
+        catch
+        {
+        }
     }
 
     /// <summary>Disk path of the cached PNG for a bundle id, or null. Never fetches.</summary>
@@ -62,18 +91,73 @@ public sealed class AppIconService
             onReady?.Invoke(cached);
             return;
         }
-        if (NoIcon.ContainsKey(id) || !InFlight.TryAdd(id, 0))
+        if (NoIcon.ContainsKey(id))
+        {
+            return;
+        }
+        if (FailedUntilTickMs.TryGetValue(id, out long until) && Environment.TickCount64 < until)
+        {
+            return;
+        }
+
+        List<Action<string>>? ownedCallbacks = null;
+        var callbacks = InFlight.GetOrAdd(id, _ =>
+        {
+            ownedCallbacks = new List<Action<string>>();
+            return ownedCallbacks;
+        });
+        if (onReady is not null)
+        {
+            lock (callbacks)
+            {
+                callbacks.Add(onReady);
+            }
+        }
+        // Re-check cache after registering in case the in-flight fetch just finished and removed itself.
+        if (GetCachedIconPath(id) is { } justCached)
+        {
+            InFlight.TryRemove(new KeyValuePair<string, List<Action<string>>>(id, callbacks));
+            bool shouldInvoke = false;
+            if (onReady is not null)
+            {
+                lock (callbacks)
+                {
+                    shouldInvoke = callbacks.Remove(onReady);
+                }
+            }
+            if (shouldInvoke)
+            {
+                onReady!(justCached);
+            }
+            return;
+        }
+        if (NoIcon.ContainsKey(id) ||
+            (FailedUntilTickMs.TryGetValue(id, out long retryAt) && Environment.TickCount64 < retryAt))
+        {
+            InFlight.TryRemove(new KeyValuePair<string, List<Action<string>>>(id, callbacks));
+            if (onReady is not null)
+            {
+                lock (callbacks)
+                {
+                    callbacks.Remove(onReady);
+                }
+            }
+            return;
+        }
+        if (ownedCallbacks is null)
         {
             return;
         }
 
         _ = Task.Run(async () =>
         {
+            string? readyPath = null;
             try
             {
                 string? url = await LookupArtworkUrlAsync(id).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(url))
                 {
+                    // A real "no store listing" answer is final for the session.
                     NoIcon.TryAdd(id, 0);
                     return;
                 }
@@ -87,15 +171,31 @@ public sealed class AppIconService
                 string tmp = path + ".tmp";
                 await File.WriteAllBytesAsync(tmp, png).ConfigureAwait(false);
                 File.Move(tmp, path, overwrite: true);
-                onReady?.Invoke(path);
+                FailedUntilTickMs.TryRemove(id, out _);
+                readyPath = path;
             }
             catch
             {
-                NoIcon.TryAdd(id, 0);
+                // Transient network/disk failure: retry after a cooldown instead of pinning the
+                // fallback icon for the whole session, but do not hammer the API per row.
+                FailedUntilTickMs[id] = Environment.TickCount64 + RetryCooldownMs;
             }
             finally
             {
-                InFlight.TryRemove(id, out _);
+                InFlight.TryRemove(new KeyValuePair<string, List<Action<string>>>(id, ownedCallbacks));
+                if (readyPath is not null)
+                {
+                    Action<string>[] toNotify;
+                    lock (ownedCallbacks)
+                    {
+                        toNotify = ownedCallbacks.ToArray();
+                        ownedCallbacks.Clear();
+                    }
+                    foreach (var cb in toNotify)
+                    {
+                        try { cb(readyPath); } catch { }
+                    }
+                }
             }
         });
     }
@@ -124,6 +224,12 @@ public sealed class AppIconService
         using HttpResponseMessage resp = await Http.SendAsync(req).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
         {
+            // 429/5xx are transient service issues: throw so EnsureIconAsync applies the retry
+            // cooldown instead of pinning the fallback icon for the whole session.
+            if ((int)resp.StatusCode >= 500 || (int)resp.StatusCode == 429)
+            {
+                throw new HttpRequestException($"iTunes lookup failed with {(int)resp.StatusCode}");
+            }
             return null;
         }
         string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);

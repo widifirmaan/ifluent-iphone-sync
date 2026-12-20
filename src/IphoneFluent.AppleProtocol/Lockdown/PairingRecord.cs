@@ -73,6 +73,10 @@ public sealed class PairingRecord
     {
         if (string.IsNullOrWhiteSpace(udid)) return null;
         string clean = udid.Trim();
+        if (clean.IndexOfAny(['/', '\\', ':', '\0']) >= 0 || clean.Contains("..", StringComparison.Ordinal))
+        {
+            return null;
+        }
         string file = $"{clean}.plist";
 
         var candidates = new List<string>();

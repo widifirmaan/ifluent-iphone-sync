@@ -176,9 +176,14 @@ public static class CryptexdClient
 
     private static byte[] UnwrapNonce(byte[] blob)
     {
-        if (blob.Length < 6) throw new InvalidDataException($"Malformed cryptex nonce length {blob.Length}.");
+        // Layout: 2-byte lead, nonce bytes, then a little-endian u32 holding the nonce length.
+        if (blob.Length < 7 || blob.Length > 1024)
+            throw new InvalidDataException($"Malformed cryptex nonce length {blob.Length}.");
         uint len = BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(blob.Length - 4, 4));
-        if (2 + len > blob.Length) throw new InvalidDataException("Cryptex nonce length exceeds blob size.");
+        // The nonce region ends before the trailing length field, so cap at blob.Length - 6;
+        // allowing 2 + len up to blob.Length would fold the length bytes into the nonce.
+        if (len == 0 || len > blob.Length - 6 || len > 64)
+            throw new InvalidDataException($"Cryptex nonce length {len} out of range for blob {blob.Length}.");
         return blob[2..(2 + (int)len)];
     }
 

@@ -64,7 +64,7 @@ public static class RtcpCodec
     private static readonly byte[] AppNameFrameAck = [0x00, 0x00, 0x00, 0x05];
 
     public static bool IsRtcp(ReadOnlySpan<byte> buf) =>
-        buf.Length >= 2 && buf[1] >= PtSenderReport && buf[1] <= PtPsfb;
+        buf.Length >= 4 && (buf[0] >> 6) == 2 && buf[1] >= PtSenderReport && buf[1] <= PtPsfb;
 
     public static (uint Ssrc, uint NtpMiddle)? ParseFirstSenderReport(ReadOnlySpan<byte> buf)
     {
@@ -129,12 +129,13 @@ public static class RtcpCodec
 
     public static byte[] BuildFir(uint ourSsrc, uint mediaSsrc, byte seqNr)
     {
+        // RFC 5104 §4.3.1: common header (sender SSRC, media SSRC=0) + FCI (SSRC, seq, 3 reserved).
         byte[] pkt = new byte[20];
         pkt[0] = 0x84; // V=2, FMT=4 (FIR)
         pkt[1] = PtPsfb;
         BinaryPrimitives.WriteUInt16BigEndian(pkt.AsSpan(2, 2), 4);
         BinaryPrimitives.WriteUInt32BigEndian(pkt.AsSpan(4, 4), ourSsrc);
-        // [8..12] = 0
+        // [8..12] media SSRC = 0 per spec
         BinaryPrimitives.WriteUInt32BigEndian(pkt.AsSpan(12, 4), mediaSsrc);
         pkt[16] = seqNr;
         return pkt;

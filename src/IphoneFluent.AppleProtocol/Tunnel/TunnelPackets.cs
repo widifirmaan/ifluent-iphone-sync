@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Net;
 
 namespace IphoneFluent.AppleProtocol.Tunnel;
 
@@ -21,8 +20,6 @@ public static class TunnelPacketCodec
     public const byte ProtoUdp = 17;
 
     public readonly record struct ParsedIpv6(
-        IPAddress Source,
-        IPAddress Destination,
         byte NextHeader,
         ReadOnlyMemory<byte> Payload);
 
@@ -49,10 +46,8 @@ public static class TunnelPacketCodec
         ushort payloadLen = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(4, 2));
         if (Ipv6HeaderSize + payloadLen > packet.Length) return false;
 
-        var src = new IPAddress(packet.AsSpan(8, 16));
-        var dst = new IPAddress(packet.AsSpan(24, 16));
         byte nextHeader = packet[6];
-        ipv6 = new ParsedIpv6(src, dst, nextHeader, packet.AsMemory(Ipv6HeaderSize, payloadLen));
+        ipv6 = new ParsedIpv6(nextHeader, packet.AsMemory(Ipv6HeaderSize, payloadLen));
         return true;
     }
 
@@ -104,6 +99,10 @@ public static class TunnelPacketCodec
     {
         int tcpHeaderLen = synMss.HasValue ? 24 : 20;
         int tcpTotalLen = tcpHeaderLen + payload.Length;
+        if (tcpTotalLen > ushort.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(payload), "IPv6 TCP segment exceeds the 65535-byte maximum length.");
+        }
         byte[] packet = new byte[Ipv6HeaderSize + tcpTotalLen];
 
         WriteIpv6Header(packet, srcIp16, dstIp16, ProtoTcp, (ushort)tcpTotalLen);
@@ -138,6 +137,10 @@ public static class TunnelPacketCodec
         ReadOnlySpan<byte> payload)
     {
         int udpTotalLen = 8 + payload.Length;
+        if (udpTotalLen > ushort.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(payload), "IPv6 UDP datagram exceeds the 65535-byte maximum length.");
+        }
         byte[] packet = new byte[Ipv6HeaderSize + udpTotalLen];
 
         WriteIpv6Header(packet, srcIp16, dstIp16, ProtoUdp, (ushort)udpTotalLen);

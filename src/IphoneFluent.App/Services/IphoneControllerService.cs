@@ -2,6 +2,8 @@ using System.Collections.ObjectModel;
 using System.Net.NetworkInformation;
 using IphoneFluent.App.Dialogs;
 using IphoneFluent.AppleProtocol;
+using IphoneFluent.AppleProtocol.Plist;
+using IphoneFluent.AppleProtocol.RemoteXpc;
 using IphoneFluent.AppleProtocol.Security;
 using IphoneFluent.AppleProtocol.Services;
 using IphoneFluent.AppleProtocol.Services.DisplayStream;
@@ -57,6 +59,11 @@ public sealed record SavedDeviceItem(
 
 public sealed class IphoneControllerService : IAsyncDisposable
 {
+    public const string AppServiceRsdServiceName = "com.apple.coredevice.appservice";
+    public const string LaunchApplicationFeature = "com.apple.coredevice.feature.launchapplication";
+    // iOS forgets the external keyboard after roughly 30 s without a HID report.
+    private const int KeyboardPresencePulseMs = 10_000;
+
     private readonly DispatcherQueue _uiDispatcher;
     private readonly DeviceSecretVault _vault;
     private readonly ConnectionOrchestrator _orchestrator;
@@ -88,6 +95,9 @@ public sealed class IphoneControllerService : IAsyncDisposable
         "session.log"));
 
     private CancellationTokenSource? _connectAttemptCts;
+    private int _connectInFlight;
+    private int _displayLossRetryInFlight;
+    private DisplayMediaStreamSession? _latestFaultedDisplay;
     private CancellationTokenSource? _usbFlowCts;
     private Task? _usbWatcherTask;
     private Task? _usbFlowTask;
@@ -126,8 +136,12 @@ public sealed class IphoneControllerService : IAsyncDisposable
     private double _clipboardTransferPercent;
     private readonly SyntheticPasteTracker _syntheticPastes = new();
     private long _syntheticPasteGeneration;
-    private volatile bool _isCtrlHeldOnPc;
-    private long _lastDisplayRecoveryRestartTickMs;
+    private bool _isCtrlHeldOnPc;
+    private int _unlockGate;
+    private int _screenshotGate;
+    private long _lastDisplayRecoveryRestartTickMs = 0;
+    private volatile bool _isMirrorPaused;
+    private volatile bool _resumeAudioAfterMirrorPause;
 
     public IphoneControllerService(DispatcherQueue uiDispatcher)
     {
@@ -153,6 +167,13 @@ public sealed class IphoneControllerService : IAsyncDisposable
         _presenter.FrameSizeChanged += (_, size) =>
             RunOnUi(() => VideoSizeChanged?.Invoke(size));
         _presenter.ExternalLockStateChanged += OnExternalBlackScreenChanged;
+        _presenter.KeyframeNeeded += () =>
+        {
+            if (Volatile.Read(ref _displaySession) is { } disp)
+            {
+                _ = disp.RequestKeyframeAsync();
+            }
+        };
         _hidCommandWorkerTask = Task.Run(() => RunHidCommandWorkerAsync(_lifetimeCts.Token));
     }
 
@@ -179,10 +200,11 @@ public sealed class IphoneControllerService : IAsyncDisposable
         get
         {
             var session = Volatile.Read(ref _session);
-            return session is not null && _hasFirstVideoFrame && !_autoUnlockInProgress;
+            return session is not null && _hasFirstVideoFrame && !_autoUnlockInProgress && !_isMirrorPaused;
         }
     }
     public bool IsAudioForwardedToPc => _isAudioForwardedToPc;
+    public bool IsMirrorPaused => _isMirrorPaused;
     public bool IsScreenDimmed => Volatile.Read(ref _hid)?.IsScreenDimmed ?? false;
     public bool IsIphoneLocked => (Volatile.Read(ref _hid)?.IsLockedByController ?? false) || _isExternallyLocked;
     public bool IsUnlocking => _autoUnlockInProgress || _isUnlockInProgress;
@@ -226,11 +248,27 @@ public sealed class IphoneControllerService : IAsyncDisposable
     /// </summary>
     public async Task ToggleLockAsync()
     {
-        if (_hid is not { } hid || _isUnlockInProgress || _autoUnlockInProgress)
+        if (_hid is not { } hid)
         {
             return;
         }
+        // Atomic single-flight guard: two quick UI clicks must not run two unlock sequences.
+        if (Interlocked.CompareExchange(ref _unlockGate, 1, 0) != 0)
+        {
+            return;
+        }
+        try
+        {
+            await ToggleLockCoreAsync(hid).ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref _unlockGate, 0);
+        }
+    }
 
+    private async Task ToggleLockCoreAsync(HidController hid)
+    {
         if (IsIphoneLocked)
         {
             _isUnlockInProgress = true;
@@ -242,11 +280,12 @@ public sealed class IphoneControllerService : IAsyncDisposable
                 string? udid = _session?.Device.Udid;
                 StoredDeviceRecord? pinRecord = !string.IsNullOrEmpty(udid) ? _vault.LoadDevice(udid) : null;
                 bool hasPin = pinRecord is not null && !pinRecord.NoPin && !string.IsNullOrWhiteSpace(pinRecord.Pin);
+                bool unlockSucceeded = false;
 
                 if (hasPin && pinRecord is not null)
                 {
                     RaiseLog("[HID] Unlock requested — waking iPhone and running Auto-Unlock PIN...");
-                    await SafeHidAsync(() => hid.TryAutoUnlockWithPinAsync(
+                    unlockSucceeded = await SafeHidAsync(() => hid.TryAutoUnlockWithPinAsync(
                         pinRecord.Pin,
                         pinRecord.NoPin,
                         _lifetimeCts.Token,
@@ -257,22 +296,30 @@ public sealed class IphoneControllerService : IAsyncDisposable
                 else
                 {
                     RaiseLog("[HID] Unlock requested (no saved PIN) — waking iPhone and swiping up...");
-                    await SafeHidAsync(async () =>
+                    unlockSucceeded = await SafeHidAsync(async () =>
                     {
                         await hid.PressButtonAsync(IndigoButtonKind.Wake, holdMs: 65, _lifetimeCts.Token).ConfigureAwait(false);
                         await Task.Delay(900, _lifetimeCts.Token).ConfigureAwait(false);
                         await hid.SwipeUnlockFromBottomAsync(_currentRotationDegrees, _lifetimeCts.Token).ConfigureAwait(false);
+                        return true;
                     }).ConfigureAwait(false);
                 }
 
-                _isExternallyLocked = false;
-                hid.ClearLockState();
-                _presenter.ResetExternalLockState();
-                _presenter.SuppressExternalLockTransitions(suppressDetectMs: 1200);
-                _presenter.SetPrivacyBlur(false);
-                if (_displaySession is { } disp)
+                if (unlockSucceeded)
                 {
-                    try { await disp.RequestKeyframeAsync().ConfigureAwait(false); } catch { }
+                    _isExternallyLocked = false;
+                    hid.ClearLockState();
+                    _presenter.ResetExternalLockState();
+                    _presenter.SuppressExternalLockTransitions(suppressDetectMs: 1200);
+                    _presenter.SetPrivacyBlur(false);
+                    if (_displaySession is { } disp)
+                    {
+                        try { await disp.RequestKeyframeAsync().ConfigureAwait(false); } catch { }
+                    }
+                }
+                else
+                {
+                    _presenter.SuppressExternalLockTransitions(suppressDetectMs: 1200);
                 }
             }
             finally
@@ -307,7 +354,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
     /// </summary>
     public async Task<string?> TakeScreenshotAsync()
     {
-        if (_isScreenshotInProgress) return null;
+        if (Interlocked.Exchange(ref _screenshotGate, 1) != 0) return null;
 
         _isScreenshotInProgress = true;
         RaiseStateChanged();
@@ -362,13 +409,14 @@ public sealed class IphoneControllerService : IAsyncDisposable
         finally
         {
             _isScreenshotInProgress = false;
+            Volatile.Write(ref _screenshotGate, 0);
             RaiseStateChanged();
         }
     }
 
     public event Action? StateChanged;
     public event Action? PreferencesChanged;
-    public event Action? NotificationActivationRequested;
+    public event Action<string?>? NotificationActivationRequested;
     public event Action<(uint Width, uint Height)>? VideoSizeChanged;
     public event Action<EnvironmentReport>? EnvironmentChecked;
     public event Action<string, InfoBarSeverityKind>? BannerNotification;
@@ -398,7 +446,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
         _winNotifier.EnsureRegistered();
         _notifications.SetAutoConnectPaused(true);
         _ = _notifications.StartAsync();
-        _ = RefreshTailscaleAsync();
+        _ = RefreshTailscaleSafeAsync();
         _usbWatcherTask = Task.Run(() => RunStartupAndUsbLoopAsync(_lifetimeCts.Token));
         return Task.CompletedTask;
     }
@@ -408,6 +456,21 @@ public sealed class IphoneControllerService : IAsyncDisposable
         var snap = await _tailscale.RefreshStatusAsync(_lifetimeCts.Token).ConfigureAwait(false);
         ApplyTailscaleSnapshot(snap);
         return snap;
+    }
+
+    private async Task RefreshTailscaleSafeAsync()
+    {
+        try
+        {
+            await RefreshTailscaleAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            RaiseLog($"[Tailscale] Status refresh failed: {ex.Message}");
+        }
     }
 
     public async Task<TailscaleStatusSnapshot> LoginTailscaleAsync(bool forceReauth, Action<string>? onStatus = null)
@@ -450,7 +513,6 @@ public sealed class IphoneControllerService : IAsyncDisposable
 
     public void UpdateAutomationSettings(
         bool autoForwardAudio,
-        bool autoMuteIphoneSpeaker,
         bool autoDimScreen,
         bool autoLockOnStop,
         bool forwardNotificationsToWindows,
@@ -460,7 +522,6 @@ public sealed class IphoneControllerService : IAsyncDisposable
         _preferences.Update(p => p with
         {
             AutoForwardAudioOnConnect = autoForwardAudio,
-            AutoMuteIphoneSpeakerOnForward = autoMuteIphoneSpeaker,
             AutoDimScreenOnConnect = autoDimScreen,
             AutoLockScreenOnStop = autoLockOnStop,
             ForwardNotificationsToWindows = forwardNotificationsToWindows,
@@ -475,23 +536,24 @@ public sealed class IphoneControllerService : IAsyncDisposable
         RaiseStateChanged();
     }
 
-    public async Task ToggleAudioForwardAsync()
+    public Task ToggleAudioForwardAsync()
     {
         if (_session is null || _displaySession is null)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         if (_isAudioForwardedToPc)
         {
-            await UnforwardAudioAsync(_lifetimeCts.Token).ConfigureAwait(false);
+            UnforwardAudio();
         }
         else
         {
-            await StartAudioForwardingAsync(_preferences.Current, _lifetimeCts.Token).ConfigureAwait(false);
+            StartAudioForwardingAsync(_preferences.Current);
         }
 
         RaiseStateChanged();
+        return Task.CompletedTask;
     }
 
     public async Task ToggleScreenDimAsync()
@@ -526,12 +588,17 @@ public sealed class IphoneControllerService : IAsyncDisposable
         RaiseStateChanged();
     }
 
-    private Task StartAudioForwardingAsync(AppPreferencesData prefs, CancellationToken ct)
+    private void StartAudioForwardingAsync(AppPreferencesData prefs)
     {
         if (_displaySession is null || !_displaySession.IsAudioStreamActive)
         {
             RaiseLog($"[Audio] CoreDevice audio stream unavailable: {_displaySession?.AudioStartupError ?? "inactive"}");
-            return Task.CompletedTask;
+            return;
+        }
+
+        if (_isAudioForwardedToPc && _audioPresenter.IsActive)
+        {
+            return;
         }
 
         _audioPresenter.VolumePercent = Math.Clamp(prefs.PcAudioVolumePercent, 0, 100);
@@ -541,46 +608,20 @@ public sealed class IphoneControllerService : IAsyncDisposable
         {
             RaiseLog($"[Audio] Failed to start PC audio output: {_audioPresenter.LastError ?? "unknown"}");
             _isAudioForwardedToPc = false;
-            return Task.CompletedTask;
+            return;
         }
 
         _isAudioForwardedToPc = true;
-        RaiseLog("[Audio] Auto-forwarding iPhone audio -> PC (48 kHz AAC-ELD).");
-
-        if (prefs.AutoMuteIphoneSpeakerOnForward && _hid is { } hid)
-        {
-            return SafeHidAsync(async () =>
-            {
-                if (await hid.MuteIphoneSpeakerForForwardAsync(ct: ct).ConfigureAwait(false))
-                {
-                    RaiseLog("[Audio] Silenced iPhone physical speaker while forwarding.");
-                }
-            });
-        }
-
-        return Task.CompletedTask;
+        RaiseLog("[Audio] Forwarding iPhone audio -> PC (48 kHz AAC-ELD).");
     }
 
-    private Task UnforwardAudioAsync(CancellationToken ct) =>
-        UnforwardAudioForHidAsync(_hid, ct);
-
-    private async Task UnforwardAudioForHidAsync(HidController? hid, CancellationToken ct)
+    private void UnforwardAudio()
     {
         bool wasForwarded = _isAudioForwardedToPc;
         _isAudioForwardedToPc = false;
         _audioPresenter.Stop();
 
-        if (hid is not null && hid.IsSpeakerMutedForForward)
-        {
-            await SafeHidAsync(async () =>
-            {
-                if (await hid.RestoreIphoneSpeakerAfterForwardAsync(ct: ct).ConfigureAwait(false))
-                {
-                    RaiseLog("[Audio] Restored iPhone speaker volume (unforwarded).");
-                }
-            }).ConfigureAwait(false);
-        }
-        else if (wasForwarded)
+        if (wasForwarded)
         {
             RaiseLog("[Audio] Stopped PC audio forwarding.");
         }
@@ -692,9 +733,119 @@ public sealed class IphoneControllerService : IAsyncDisposable
         }
     }
 
-    private async Task<bool> TryReconnectDisplayStreamAsync()
+    public async Task PauseMirrorForMinimizeAsync()
     {
-        if (_isShuttingDown)
+        if (_isShuttingDown || Volatile.Read(ref _session) is null || _isMirrorPaused)
+        {
+            return;
+        }
+        if (!await _transitionLock.WaitAsync(TimeSpan.FromMilliseconds(1500)).ConfigureAwait(false))
+        {
+            return;
+        }
+        try
+        {
+            if (_isShuttingDown || _isMirrorPaused || Volatile.Read(ref _session) is null)
+            {
+                return;
+            }
+            _isMirrorPaused = true;
+            _resumeAudioAfterMirrorPause = _isAudioForwardedToPc;
+            _hasFirstVideoFrame = false;
+
+            UnforwardAudio();
+
+            var displaySession = Interlocked.Exchange(ref _displaySession, null);
+            if (displaySession is not null)
+            {
+                displaySession.AccessUnitReceived -= OnVideoAccessUnitReceived;
+                displaySession.AudioAccessUnitReceived -= OnAudioAccessUnitReceived;
+                try { await displaySession.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+            _presenter.ResetStream(preservePrivacyBlur: true);
+            RaiseLog("[Session] Window minimized: paused mirror and audio to save battery.");
+            RaiseStateChanged();
+        }
+        finally
+        {
+            _transitionLock.Release();
+        }
+    }
+
+    public async Task ResumeMirrorFromMinimizeAsync()
+    {
+        if (_isShuttingDown || !_isMirrorPaused)
+        {
+            return;
+        }
+        if (!await _transitionLock.WaitAsync(TimeSpan.FromMilliseconds(1500)).ConfigureAwait(false))
+        {
+            return;
+        }
+        try
+        {
+            if (_isShuttingDown || !_isMirrorPaused)
+            {
+                return;
+            }
+            var session = Volatile.Read(ref _session);
+            if (session is null)
+            {
+                _isMirrorPaused = false;
+                _resumeAudioAfterMirrorPause = false;
+                return;
+            }
+            if (Volatile.Read(ref _displaySession) is not null)
+            {
+                _isMirrorPaused = false;
+                return;
+            }
+
+            try
+            {
+                using var restartCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+                restartCts.CancelAfter(TimeSpan.FromSeconds(6));
+                var fresh = await DisplayMediaStreamSession.StartAsync(session, enableAudio: true, restartCts.Token).ConfigureAwait(false);
+                if (_isShuttingDown || !ReferenceEquals(Volatile.Read(ref _session), session))
+                {
+                    try { await fresh.DisposeAsync().ConfigureAwait(false); } catch { }
+                    return;
+                }
+                _displaySession = fresh;
+                _isMirrorPaused = false;
+                _presenter.SuppressExternalLockTransitions(suppressDetectMs: 1200);
+                _audioPresenter.ResetStreamBuffer();
+                AttachDisplaySessionEvents(fresh);
+                if (fresh.AudioStartupError is { } audioErr)
+                {
+                    RaiseLog($"[Audio] CoreDevice audio stream unavailable: {audioErr}");
+                }
+                _ = Task.Run(() => RunDisplayLockMonitorLoopAsync(fresh, _lifetimeCts.Token));
+                if (_resumeAudioAfterMirrorPause)
+                {
+                    _resumeAudioAfterMirrorPause = false;
+                    StartAudioForwardingAsync(_preferences.Current);
+                }
+                RaiseLog("[Session] Window restored: resumed mirror.");
+                RaiseStateChanged();
+                await fresh.RequestKeyframeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _isMirrorPaused = false;
+                RaiseLog($"[Session] Resume mirror from minimize failed: {ex.Message}");
+                RaiseStateChanged();
+            }
+        }
+        finally
+        {
+            _transitionLock.Release();
+        }
+    }
+
+    private async Task<bool> TryReconnectDisplayStreamAsync(DisplayMediaStreamSession? faulted = null)
+    {
+        if (_isShuttingDown || _isMirrorPaused)
         {
             return false;
         }
@@ -712,12 +863,27 @@ public sealed class IphoneControllerService : IAsyncDisposable
 
         try
         {
-            if (_isShuttingDown || !ReferenceEquals(Volatile.Read(ref _session), session))
+            if (_isShuttingDown || _isMirrorPaused || !ReferenceEquals(Volatile.Read(ref _session), session))
             {
                 return false;
             }
 
-            var expected = Interlocked.Exchange(ref _displaySession, null);
+            // Retry loops can overlap; when a specific faulted stream is named, only tear down
+            // if that stream is still the live one (another retry may already have replaced it).
+            DisplayMediaStreamSession? expected;
+            if (faulted is not null)
+            {
+                var current = Volatile.Read(ref _displaySession);
+                if (current is not null && !ReferenceEquals(current, faulted))
+                {
+                    return false;
+                }
+                expected = Interlocked.Exchange(ref _displaySession, null);
+            }
+            else
+            {
+                expected = Interlocked.Exchange(ref _displaySession, null);
+            }
             if (expected is not null)
             {
                 expected.AccessUnitReceived -= OnVideoAccessUnitReceived;
@@ -739,6 +905,10 @@ public sealed class IphoneControllerService : IAsyncDisposable
             }
 
             _displaySession = fresh;
+            if (ReferenceEquals(Volatile.Read(ref _latestFaultedDisplay), faulted))
+            {
+                Volatile.Write(ref _latestFaultedDisplay, null);
+            }
             _audioPresenter.ResetStreamBuffer();
             AttachDisplaySessionEvents(fresh);
             if (fresh.AudioStartupError is { } audioErr)
@@ -935,9 +1105,12 @@ public sealed class IphoneControllerService : IAsyncDisposable
             _presenter.SetPrivacyBlur(false);
             RaiseStateChanged();
         }
-        long moveSeq = isMove ? Interlocked.Increment(ref _pendingTouchMoveSeq) : 0;
+        // Every touch event bumps the move generation so any still-queued intermediate move
+        // samples short-circuit instantly. That keeps down/up latency tiny: a delayed up is
+        // what makes a quick tap register as a long press on iOS.
+        long moveSeq = Interlocked.Increment(ref _pendingTouchMoveSeq);
         var (ix, iy) = HidController.MapNormalizedToIos(normX, normY, _currentRotationDegrees);
-        return EnqueueHidAsync(() =>
+        Func<Task> work = () =>
         {
             if (isMove && moveSeq != Volatile.Read(ref _pendingTouchMoveSeq))
             {
@@ -950,7 +1123,10 @@ public sealed class IphoneControllerService : IAsyncDisposable
             _lastTouchX = ix;
             _lastTouchY = iy;
             return hid.SendTouchAsync(touching, ix, iy, _lifetimeCts.Token, isMove);
-        });
+        };
+        // Moves are positional samples: drop them when the worker queue is saturated instead of
+        // growing a backlog. Down/up must always be delivered, so they wait for room.
+        return isMove ? TryEnqueueHidAsync(work) : EnqueueHidAsync(work);
     }
 
     public Task SwipeNormalizedAsync(double x1, double y1, double x2, double y2)
@@ -989,14 +1165,27 @@ public sealed class IphoneControllerService : IAsyncDisposable
             return Task.CompletedTask;
         }
 
-        var pFrom = HidController.MapNormalizedToIos(cmd.AnchorX, cmd.FromY, _currentRotationDegrees);
-        var pTo = HidController.MapNormalizedToIos(cmd.AnchorX, cmd.ToY, _currentRotationDegrees);
+        // Horizontal commands carry the drag travel in FromY/ToY and the cross-axis anchor in
+        // AnchorX, so the axes are swapped before mapping into iOS device space.
+        var pFrom = cmd.Horizontal
+            ? HidController.MapNormalizedToIos(cmd.FromY, cmd.AnchorX, _currentRotationDegrees)
+            : HidController.MapNormalizedToIos(cmd.AnchorX, cmd.FromY, _currentRotationDegrees);
+        var pTo = cmd.Horizontal
+            ? HidController.MapNormalizedToIos(cmd.ToY, cmd.AnchorX, _currentRotationDegrees)
+            : HidController.MapNormalizedToIos(cmd.AnchorX, cmd.ToY, _currentRotationDegrees);
+        // Every scroll command bumps the generation: a queued Move from an earlier gesture or
+        // before a runway reset / release is stale and must not inject a stray drag (ghost scroll).
+        long moveSeq = Interlocked.Increment(ref _pendingTouchMoveSeq);
         bool isPureMove = cmd.Kind == ScrollActionKind.Move;
-        long moveSeq = isPureMove ? Interlocked.Increment(ref _pendingTouchMoveSeq) : 0;
 
         return EnqueueHidAsync(async () =>
         {
             if (isPureMove && moveSeq != Volatile.Read(ref _pendingTouchMoveSeq))
+            {
+                return;
+            }
+            // A stale runway reset must not tear down a newer gesture's contact.
+            if (cmd.Kind == ScrollActionKind.ResetRunwayAndMove && moveSeq != Volatile.Read(ref _pendingTouchMoveSeq))
             {
                 return;
             }
@@ -1027,17 +1216,22 @@ public sealed class IphoneControllerService : IAsyncDisposable
                     await Task.Delay(16, ct).ConfigureAwait(false);
                     await hid.SendTouchAsync(false, pFrom.X, pFrom.Y, ct).ConfigureAwait(false);
                     await Task.Delay(14, ct).ConfigureAwait(false);
-                    var pAnchor = HidController.MapNormalizedToIos(cmd.AnchorX, TrackpadScrollPlanner.RunwayAnchorY, _currentRotationDegrees);
+                    var pAnchor = cmd.Horizontal
+                        ? HidController.MapNormalizedToIos(TrackpadScrollPlanner.RunwayAnchorY, cmd.AnchorX, _currentRotationDegrees)
+                        : HidController.MapNormalizedToIos(cmd.AnchorX, TrackpadScrollPlanner.RunwayAnchorY, _currentRotationDegrees);
                     await hid.SendTouchAsync(true, pAnchor.X, pAnchor.Y, ct, isMove: true).ConfigureAwait(false);
                     await Task.Delay(8, ct).ConfigureAwait(false);
                     await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct, isMove: true).ConfigureAwait(false);
                     break;
 
                 case ScrollActionKind.BrakeAndRelease:
+                    // Hold the contact stationary briefly before lifting so iOS reads zero release
+                    // velocity. Lifting mid-motion triggered an inertial fling that felt "fast" and
+                    // overshot lists on every touchpad gesture.
                     await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct, isMove: true).ConfigureAwait(false);
-                    await Task.Delay(18, ct).ConfigureAwait(false);
+                    await Task.Delay(16, ct).ConfigureAwait(false);
                     await hid.SendTouchAsync(true, pTo.X, pTo.Y, ct, isMove: true).ConfigureAwait(false);
-                    await Task.Delay(18, ct).ConfigureAwait(false);
+                    await Task.Delay(16, ct).ConfigureAwait(false);
                     await hid.SendTouchAsync(false, pTo.X, pTo.Y, ct).ConfigureAwait(false);
                     break;
             }
@@ -1091,6 +1285,76 @@ public sealed class IphoneControllerService : IAsyncDisposable
             ? EnqueueHidAsync(() => _hid is { } h ? h.PressButtonAsync(btn, holdMs: 60, _lifetimeCts.Token) : Task.CompletedTask)
             : Task.CompletedTask;
 
+    /// <summary>
+    /// Brings the app that produced an ANCS notification to the iPhone foreground via the
+    /// CoreDevice appservice feature (iOS 17+). Returns false when the service or feature is
+    /// unavailable so callers can fall back to just showing the window.
+    /// </summary>
+    public async Task<bool> LaunchAppOnIphoneAsync(string? bundleIdentifier)
+    {
+        if (_isShuttingDown || string.IsNullOrWhiteSpace(bundleIdentifier))
+        {
+            return false;
+        }
+        var session = Volatile.Read(ref _session);
+        if (session is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var launchCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+            launchCts.CancelAfter(TimeSpan.FromSeconds(6));
+            RaiseLog($"[Launch] Opening {bundleIdentifier} on iPhone (service={AppServiceRsdServiceName}, feature={LaunchApplicationFeature})...");
+            var client = await session.OpenCoreDeviceServiceAsync(AppServiceRsdServiceName, launchCts.Token)
+                .ConfigureAwait(false);
+            await using (client.ConfigureAwait(false))
+            {
+                var input = new Dictionary<string, PlistValue>(StringComparer.Ordinal)
+                {
+                    ["applicationSpecifier"] = PlistValue.Dict(new Dictionary<string, PlistValue>(StringComparer.Ordinal)
+                    {
+                        ["bundleIdentifier"] = PlistValue.Dict(new Dictionary<string, PlistValue>(StringComparer.Ordinal)
+                        {
+                            ["_0"] = PlistValue.String(bundleIdentifier)
+                        })
+                    }),
+                    // Matches the CoreDevice codable shape: only the documented option keys are sent.
+                    ["options"] = PlistValue.Dict(new Dictionary<string, PlistValue>(StringComparer.Ordinal)
+                    {
+                        ["arguments"] = PlistValue.Array(),
+                        ["environmentVariables"] = PlistValue.Dict(),
+                        ["standardIOUsesPseudoterminals"] = PlistValue.Boolean(true),
+                        ["startStopped"] = PlistValue.Boolean(false),
+                        ["terminateExisting"] = PlistValue.Boolean(false),
+                        ["user"] = PlistValue.Dict(new Dictionary<string, PlistValue>(StringComparer.Ordinal)
+                        {
+                            ["active"] = PlistValue.Boolean(true),
+                            ["shortName"] = PlistValue.String("mobile")
+                        }),
+                        // CoreDevice decodes this as a binary plist; zero-length data fails with
+                        // "Cannot parse a NULL or zero-length data".
+                        ["platformSpecificOptions"] = PlistValue.Data(PlistCodec.ToBinaryBytes(PlistValue.Dict()))
+                    }),
+                    ["standardIOIdentifiers"] = PlistValue.Dict()
+                };
+
+                await client.InvokeWithPlistAsync(LaunchApplicationFeature, input, launchCts.Token)
+                    .ConfigureAwait(false);
+                // Brief settle so the iPhone app has time to come to the foreground.
+                try { await Task.Delay(250, launchCts.Token).ConfigureAwait(false); } catch (OperationCanceledException) { }
+            }
+            RaiseLog($"[Launch] Opened {bundleIdentifier} on iPhone.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RaiseLog($"[Launch] Could not open {bundleIdentifier} on iPhone: {ex.Message}");
+            return false;
+        }
+    }
+
     public Task SendKeyboardTapAsync(int virtualKey) => _hid is not null && HidController.TryMapVirtualKeyToHidUsage(virtualKey, out byte u)
         ? EnqueueHidAsync(() => _hid is { } h ? h.SendKeyboardTapAsync(u, ct: _lifetimeCts.Token) : Task.CompletedTask)
         : Task.CompletedTask;
@@ -1119,7 +1383,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
         byte usage;
         if (isCtrlVk)
         {
-            _isCtrlHeldOnPc = down;
+            Volatile.Write(ref _isCtrlHeldOnPc, down);
             usage = HidController.KeyLeftGui;
         }
         else if (!HidController.TryMapVirtualKeyToHidUsage(virtualKey, out usage))
@@ -1163,16 +1427,14 @@ public sealed class IphoneControllerService : IAsyncDisposable
                     await EnqueueHidAsync(async () =>
                     {
                         if (Volatile.Read(ref _hid) is not { } hid || pasteGen != Volatile.Read(ref _syntheticPasteGeneration)) return;
-                    if (shiftPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftShift, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
-                    await hid.SendKeyboardKeyAsync(HidController.KeyLeftGui, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
-                    if (altPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftAlt, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
-                    await hid.SendKeyboardKeyAsync(usage, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
-                    await hid.SendKeyboardKeyAsync(usage, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
-                    if (altPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftAlt, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
-                    if (!_isCtrlHeldOnPc)
-                    {
-                        await hid.SendKeyboardKeyAsync(HidController.KeyLeftGui, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
-                    }
+                        bool ownGuiDown = !Volatile.Read(ref _isCtrlHeldOnPc);
+                        if (shiftPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftShift, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
+                        if (ownGuiDown) await hid.SendKeyboardKeyAsync(HidController.KeyLeftGui, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
+                        if (altPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftAlt, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
+                        await hid.SendKeyboardKeyAsync(usage, HidButtonState.Down, _lifetimeCts.Token).ConfigureAwait(false);
+                        await hid.SendKeyboardKeyAsync(usage, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
+                        if (altPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftAlt, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
+                        if (ownGuiDown) await hid.SendKeyboardKeyAsync(HidController.KeyLeftGui, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
                         if (shiftPressed) await hid.SendKeyboardKeyAsync(HidController.KeyLeftShift, HidButtonState.Up, _lifetimeCts.Token).ConfigureAwait(false);
                     }).ConfigureAwait(false);
                 }
@@ -1354,6 +1616,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
     {
         CancellationTokenSource? staleCtsToCancel = null;
         CancellationTokenSource flowCts;
+        Task flowTask;
 
         lock (_usbStateSync)
         {
@@ -1383,6 +1646,9 @@ public sealed class IphoneControllerService : IAsyncDisposable
             _usbReadyForUnplugWifi = false;
             _usbDeclinedOnCurrentPlug = false;
             _usbFlowCts = flowCts;
+            // Assign the task inside the lock so a concurrent duplicate attach sees it running.
+            flowTask = Task.Run(() => RunUsbOnboardingWorkflowAsync(deviceId, udid, flowCts));
+            _usbFlowTask = flowTask;
         }
 
         if (staleCtsToCancel is not null)
@@ -1391,7 +1657,6 @@ public sealed class IphoneControllerService : IAsyncDisposable
         }
 
         RaiseLog($"[USB] Attached {ShortUdid(udid)} (DeviceID={deviceId}).");
-        _usbFlowTask = Task.Run(() => RunUsbOnboardingWorkflowAsync(deviceId, udid, flowCts), _lifetimeCts.Token);
     }
 
     private void TriggerUsbDetached(uint detachedDeviceId)
@@ -1423,7 +1688,29 @@ public sealed class IphoneControllerService : IAsyncDisposable
         if (readyForWifi)
         {
             RaiseLog($"[USB] Unplugged DeviceID={detachedDeviceId}. Switching to Wi-Fi...");
-            _ = Task.Run(() => HandleUsbDetachedAsync(unpluggedUdid), _lifetimeCts.Token);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var retryResult = await HandleUsbDetachedAsync(unpluggedUdid).ConfigureAwait(false);
+                    if (!retryResult && !_isShuttingDown)
+                    {
+                        RaiseLog("[USB] Post-unplug Wi-Fi handoff did not connect; leaving session idle.");
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    RaiseLog($"[USB] Post-unplug Wi-Fi handoff failed: {ex.Message}");
+                    if (!_isShuttingDown)
+                    {
+                        SetLocalStatus(ConnectionPhase.Idle, string.Empty, 0);
+                        RaiseBanner($"Could not reconnect over Wi-Fi after USB unplug: {ex.Message}", InfoBarSeverityKind.Warning);
+                    }
+                }
+            }, _lifetimeCts.Token);
             return;
         }
 
@@ -1810,8 +2097,12 @@ public sealed class IphoneControllerService : IAsyncDisposable
         }
     }
 
-    private async Task HandleUsbDetachedAsync(string? udid)
+    private async Task<bool> HandleUsbDetachedAsync(string? udid)
     {
+        if (_isShuttingDown || _lifetimeCts.IsCancellationRequested)
+        {
+            return false;
+        }
         CancelInFlightConnect();
         await _transitionLock.WaitAsync(_lifetimeCts.Token).ConfigureAwait(false);
         try
@@ -1827,22 +2118,23 @@ public sealed class IphoneControllerService : IAsyncDisposable
 
         if (string.IsNullOrWhiteSpace(udid))
         {
-            return;
+            return false;
         }
 
         var record = _vault.LoadDevice(udid);
         if (record is null || record.RemotePairingIdentity is null)
         {
             SetLocalStatus(ConnectionPhase.Idle, "USB unplugged before wireless pairing completed.", 0);
-            return;
+            return false;
         }
 
         // Allow iOS time to transition coredevice/remotepairingd listener onto Wi-Fi after unplug.
         try { await Task.Delay(1300, _lifetimeCts.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) { return; }
+        catch (OperationCanceledException) { return false; }
 
         await ConnectWifiRecordAsync(record, cancelActiveUsb: false, forceTailscaleOverride: false, maxAttempts: 2)
             .ConfigureAwait(false);
+        return Volatile.Read(ref _session) is not null;
     }
 
     private async Task ConnectWifiRecordAsync(
@@ -1860,14 +2152,24 @@ public sealed class IphoneControllerService : IAsyncDisposable
             }
         }
 
-        CancelInFlightConnect();
-        _notifications.SetAutoConnectPaused(false);
-        using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
-        _connectAttemptCts = attemptCts;
+        // Single-flight: only start if no other connect attempt is live. Two overlapping attempts
+        // (tray double-click, resume while reconnecting) tear down each other's session.
+        if (Interlocked.CompareExchange(ref _connectInFlight, 1, 0) != 0)
+        {
+            RaiseLog("[Session] Connect skipped: another connect attempt is already running.");
+            return;
+        }
 
-        await _transitionLock.WaitAsync(_lifetimeCts.Token).ConfigureAwait(false);
+        CancellationTokenSource? attemptCts = null;
+        bool lockTaken = false;
         try
         {
+            CancelInFlightConnect();
+            _notifications.SetAutoConnectPaused(false);
+            attemptCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+            _connectAttemptCts = attemptCts;
+            await _transitionLock.WaitAsync(_lifetimeCts.Token).ConfigureAwait(false);
+            lockTaken = true;
             await TeardownActiveSessionLocked(allowAutoLock: false).ConfigureAwait(false);
             SetLocalStatus(ConnectionPhase.SearchingWifi, "Searching via Wi-Fi Lokal...", 5);
 
@@ -1936,16 +2238,12 @@ public sealed class IphoneControllerService : IAsyncDisposable
             RefreshSavedDevices();
 
             string via = session.Device.Transport == ConnectionTransportKind.Tailscale ? "Tailscale" : "Wi-Fi Lokal";
-            if (!record.NoPin && !string.IsNullOrWhiteSpace(record.Pin))
-            {
-                RaiseBanner($"Connected over {via} ({session.Device.Name}). Auto-unlock PIN sent once.", InfoBarSeverityKind.Success);
-            }
-            else
-            {
-                RaiseBanner($"Connected over {via} ({session.Device.Name}).", InfoBarSeverityKind.Success);
-            }
+            RaiseLog($"[Session] Connected over {via} ({session.Device.Name}).");
         }
-        catch (OperationCanceledException) when (attemptCts.IsCancellationRequested)
+        catch (OperationCanceledException) when (attemptCts?.IsCancellationRequested == true)
+        {
+        }
+        catch (OperationCanceledException)
         {
         }
         catch (Exception ex)
@@ -1957,11 +2255,16 @@ public sealed class IphoneControllerService : IAsyncDisposable
         }
         finally
         {
-            if (ReferenceEquals(_connectAttemptCts, attemptCts))
+            if (attemptCts is not null && ReferenceEquals(_connectAttemptCts, attemptCts))
             {
                 _connectAttemptCts = null;
             }
-            _transitionLock.Release();
+            attemptCts?.Dispose();
+            Volatile.Write(ref _connectInFlight, 0);
+            if (lockTaken)
+            {
+                _transitionLock.Release();
+            }
         }
     }
 
@@ -1973,9 +2276,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
         _isUnlockInProgress = false;
         Interlocked.Exchange(ref _session, session);
         _presenter.ResetStream(preservePrivacyBlur: true);
-        _presenter.SuppressExternalLockTransitions(suppressDetectMs: willAutoUnlockInitialPreviewSuppression(session, isWifiAutoUnlock) ? 6500 : 1200);
-
-        bool willAutoUnlockInitialPreviewSuppression(IphoneSession s, bool auto) => auto;
+        _presenter.SuppressExternalLockTransitions(suppressDetectMs: isWifiAutoUnlock ? 6500 : 1200);
 
         try
         {
@@ -2014,6 +2315,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
         try
         {
             _displaySession = await DisplayMediaStreamSession.StartAsync(session, enableAudio: true, ct).ConfigureAwait(false);
+            Volatile.Write(ref _latestFaultedDisplay, null);
             var activeDisplay = _displaySession;
             AttachDisplaySessionEvents(activeDisplay);
             _ = Task.Run(() => RunDisplayLockMonitorLoopAsync(activeDisplay, _lifetimeCts.Token));
@@ -2094,16 +2396,26 @@ public sealed class IphoneControllerService : IAsyncDisposable
             _notifications.SetTargetDeviceHint(session.Device.BluetoothMac, session.Device.Name, signalReconnect: false);
             _ = Task.Run(async () =>
             {
-                RaiseLog($"[BLE Pair] Checking Bluetooth & ANCS pairing for {session.Device.Name}...");
-                bool paired = await _notifications.EnsureBluetoothPairedAsync(
-                    session.Device.BluetoothMac,
-                    session.Device.Name,
-                    _lifetimeCts.Token).ConfigureAwait(false);
-                if (paired)
+                try
                 {
-                    RaiseLog($"[BLE Pair] Bluetooth & ANCS ready for {session.Device.Name}.");
+                    RaiseLog($"[BLE Pair] Checking Bluetooth & ANCS pairing for {session.Device.Name}...");
+                    bool paired = await _notifications.EnsureBluetoothPairedAsync(
+                        session.Device.BluetoothMac,
+                        session.Device.Name,
+                        _lifetimeCts.Token).ConfigureAwait(false);
+                    if (paired)
+                    {
+                        RaiseLog($"[BLE Pair] Bluetooth & ANCS ready for {session.Device.Name}.");
+                    }
+                    RaiseStateChanged();
                 }
-                RaiseStateChanged();
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    RaiseLog($"[BLE Pair] Bluetooth pairing check failed: {ex.Message}");
+                }
             });
         }
         else
@@ -2113,9 +2425,19 @@ public sealed class IphoneControllerService : IAsyncDisposable
             {
                 _ = Task.Run(async () =>
                 {
-                    if (await _notifications.ReconnectAndRepairIfMissingAsync(_lifetimeCts.Token).ConfigureAwait(false))
+                    try
                     {
-                        RaiseStateChanged();
+                        if (await _notifications.ReconnectAndRepairIfMissingAsync(_lifetimeCts.Token).ConfigureAwait(false))
+                        {
+                            RaiseStateChanged();
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (Exception ex)
+                    {
+                        RaiseLog($"[ANCS] Auto-reconnect failed: {ex.Message}");
                     }
                 });
             }
@@ -2124,12 +2446,13 @@ public sealed class IphoneControllerService : IAsyncDisposable
         if (_hid is { } liveHid)
         {
             _ = Task.Run(() => liveHid.PrewarmKeyboardSurfaceAsync(_lifetimeCts.Token));
+            _ = Task.Run(() => RunKeyboardPresenceLoopAsync(liveHid, session, _lifetimeCts.Token));
         }
 
         var prefs = _preferences.Current;
         if (prefs.AutoForwardAudioOnConnect && _displaySession is not null)
         {
-            await StartAudioForwardingAsync(prefs, ct).ConfigureAwait(false);
+            StartAudioForwardingAsync(prefs);
         }
 
         if (prefs.AutoDimScreenOnConnect && _hid is not null)
@@ -2163,50 +2486,109 @@ public sealed class IphoneControllerService : IAsyncDisposable
 
         _ = Task.Run(async () =>
         {
-            // Windows can report a short availability flap during adapter changes. Re-check
-            // before tearing down a live session.
-            await Task.Delay(400).ConfigureAwait(false);
-            if (_isShuttingDown || NetworkInterface.GetIsNetworkAvailable())
+            try
             {
-                return;
-            }
+                // Windows reports availability flaps during adapter/Wi-Fi/VPN re-negotiation.
+                // Require sustained unavailability before tearing down a live wireless session.
+                for (int check = 0; check < 4; check++)
+                {
+                    await Task.Delay(750).ConfigureAwait(false);
+                    if (_isShuttingDown || NetworkInterface.GetIsNetworkAvailable())
+                    {
+                        return;
+                    }
+                }
 
-            RaiseLog("[Network] Network connection lost; closing wireless session.");
-            await HandleConnectionLostAsync(
-                "network connection lost",
-                "Wi-Fi/network connection lost. Disconnected from iPhone.",
-                faultedSession: null,
-                expectedSession: session).ConfigureAwait(false);
+                RaiseLog("[Network] Network connection lost; closing wireless session.");
+                await HandleConnectionLostAsync(
+                    "network connection lost",
+                    "Wi-Fi/network connection lost. Disconnected from iPhone.",
+                    faultedSession: null,
+                    expectedSession: session).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                RaiseLog($"[Network] Loss handler failed: {ex.Message}");
+            }
         });
     }
 
     private async Task HandleDisplayStreamLostAsync(DisplayMediaStreamSession faultedSession, string reason)
     {
-        for (int attempt = 1; attempt <= 5 && !_isShuttingDown; attempt++)
+        // Single-flight: video and audio can fault at the same time. Remember the newest faulted
+        // stream so a stream that faults while a retry is already running is still handled instead
+        // of being treated as "recovered".
+        Volatile.Write(ref _latestFaultedDisplay, faultedSession);
+        if (Interlocked.CompareExchange(ref _displayLossRetryInFlight, 1, 0) != 0)
         {
-            RaiseLog($"[Display] Connection lost ({reason}); retrying mirror {attempt}/5...");
-            SetLocalStatus(ConnectionPhase.SearchingWifi, $"Retrying mirror {attempt}/5...", 0);
-            try
+            return;
+        }
+        try
+        {
+            while (!_isShuttingDown)
             {
-                await Task.Delay(TimeSpan.FromSeconds(5), _lifetimeCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
+                bool retryNewerFault = false;
+                for (int attempt = 1; attempt <= 5 && !_isShuttingDown; attempt++)
+                {
+                    RaiseLog($"[Display] Connection lost ({reason}); retrying mirror {attempt}/5...");
+                    SetLocalStatus(ConnectionPhase.SearchingWifi, $"Retrying mirror {attempt}/5...", 0);
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(5), _lifetimeCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
 
-            if (await TryReconnectDisplayStreamAsync().ConfigureAwait(false))
-            {
-                RaiseLog("[Display] Mirror reconnected after retry.");
-                return;
+                    var target = Volatile.Read(ref _latestFaultedDisplay) ?? faultedSession;
+
+                    // Another path already rebuilt the stream while we waited.
+                    if (Volatile.Read(ref _displaySession) is { } current &&
+                        !ReferenceEquals(current, target))
+                    {
+                        RaiseLog("[Display] Mirror already recovered by another retry.");
+                        return;
+                    }
+
+                    if (await TryReconnectDisplayStreamAsync(target).ConfigureAwait(false))
+                    {
+                        if (!ReferenceEquals(Volatile.Read(ref _latestFaultedDisplay), target) &&
+                            Volatile.Read(ref _latestFaultedDisplay) is { } newer)
+                        {
+                            // A newer fault occurred during/right after rebuild; retry for it instead of exiting.
+                            faultedSession = newer;
+                            retryNewerFault = true;
+                            break;
+                        }
+                        RaiseLog("[Display] Mirror reconnected after retry.");
+                        return;
+                    }
+                }
+
+                if (retryNewerFault)
+                {
+                    continue;
+                }
+
+                if (ReferenceEquals(Volatile.Read(ref _latestFaultedDisplay), faultedSession))
+                {
+                    await HandleConnectionLostAsync(
+                        reason,
+                        "Connection to iPhone lost. Check Wi-Fi and reconnect.",
+                        Volatile.Read(ref _latestFaultedDisplay) ?? faultedSession,
+                        Volatile.Read(ref _session)).ConfigureAwait(false);
+                    return;
+                }
             }
         }
-
-        await HandleConnectionLostAsync(
-            reason,
-            "Connection to iPhone lost. Check Wi-Fi and reconnect.",
-            faultedSession,
-            Volatile.Read(ref _session)).ConfigureAwait(false);
+        finally
+        {
+            // Do not clear _latestFaultedDisplay here: a stream that faulted while this loop was
+            // running may already have stored a newer faulted session that the next loop must see.
+            // It is cleared when the session is rebuilt (AttachLiveServicesLocked/teardown).
+            Volatile.Write(ref _displayLossRetryInFlight, 0);
+        }
     }
 
     private async Task HandleConnectionLostAsync(
@@ -2215,7 +2597,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
         DisplayMediaStreamSession? faultedSession,
         IphoneSession? expectedSession = null)
     {
-        if (!await _transitionLock.WaitAsync(TimeSpan.FromMilliseconds(900)).ConfigureAwait(false))
+        if (!await _transitionLock.WaitAsync(TimeSpan.FromMilliseconds(2000)).ConfigureAwait(false))
         {
             return;
         }
@@ -2243,7 +2625,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
 
             await TeardownActiveSessionLocked(allowAutoLock: false, fastShutdown: true).ConfigureAwait(false);
             RefreshSavedDevices();
-            SetLocalStatus(ConnectionPhase.Error, userMessage, 0);
+            RaiseStateChanged();
         }
         finally
         {
@@ -2260,6 +2642,9 @@ public sealed class IphoneControllerService : IAsyncDisposable
         _autoUnlockInProgress = false;
         _isExternallyLocked = false;
         _isUnlockInProgress = false;
+        _isMirrorPaused = false;
+        _resumeAudioAfterMirrorPause = false;
+        Volatile.Write(ref _latestFaultedDisplay, null);
         var displaySession = Interlocked.Exchange(ref _displaySession, null);
         var orientation = Interlocked.Exchange(ref _orientation, null);
         var hid = Interlocked.Exchange(ref _hid, null);
@@ -2278,10 +2663,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
         // lingers behind the disconnected overlay.
         _presenter.SetPrivacyBlur(true);
 
-        using (var audioRestoreCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(900)))
-        {
-            await UnforwardAudioForHidAsync(hid, audioRestoreCts.Token).ConfigureAwait(false);
-        }
+        UnforwardAudio();
 
         // Stop active CoreDevice display/audio capture session BEFORE sending PowerLock so iOS
         // releases remote viewing/mirroring assertions prior to screen lock.
@@ -2402,10 +2784,49 @@ public sealed class IphoneControllerService : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Keeps iOS convinced a hardware keyboard is attached for as long as the mirror session is
+    /// live, which suppresses the on-screen keyboard. One prewarm tap at connect was not enough:
+    /// iOS drops the external-keyboard state after it stops receiving HID reports.
+    /// </summary>
+    private async Task RunKeyboardPresenceLoopAsync(
+        HidController hid,
+        IphoneSession session,
+        CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(KeyboardPresencePulseMs, ct).ConfigureAwait(false);
+                if (!ReferenceEquals(Volatile.Read(ref _hid), hid) ||
+                    !ReferenceEquals(Volatile.Read(ref _session), session))
+                {
+                    return;
+                }
+                try
+                {
+                    await hid.PulseKeyboardPresenceAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
     private void AttachDisplaySessionEvents(DisplayMediaStreamSession activeDisplay)
     {
         activeDisplay.AccessUnitReceived += OnVideoAccessUnitReceived;
         activeDisplay.AudioAccessUnitReceived += OnAudioAccessUnitReceived;
+        activeDisplay.LogMessage += msg => RaiseLog($"[Display] {msg}");
         activeDisplay.StreamFaulted += msg =>
         {
             RaiseLog($"[Display] {msg}");
@@ -2421,12 +2842,9 @@ public sealed class IphoneControllerService : IAsyncDisposable
 
     private async Task RunDisplayLockMonitorLoopAsync(
         DisplayMediaStreamSession activeDisplay,
-        CancellationToken ct,
-        bool allowRecoveryRestart = true)
+        CancellationToken ct)
     {
         bool everPresented = false;
-        bool restartRequested = false;
-        bool keyframeRequestLogged = false;
         long lastPresented = _presenter.FramesPresented;
         long lastProgressMs = Environment.TickCount64;
         long lastKeyframeRequestMs = 0;
@@ -2448,7 +2866,6 @@ public sealed class IphoneControllerService : IAsyncDisposable
                     lastPresented = presented;
                     lastProgressMs = now;
                     lastKeyframeRequestMs = 0;
-                    keyframeRequestLogged = false;
                     if (presented > 0)
                     {
                         everPresented = true;
@@ -2461,109 +2878,33 @@ public sealed class IphoneControllerService : IAsyncDisposable
                     // iOS pauses video frames while the screen is locked or during unlock.
                     lastProgressMs = now;
                     lastKeyframeRequestMs = 0;
-                    keyframeRequestLogged = false;
                     continue;
                 }
 
                 long stalledMs = now - lastProgressMs;
-                long keyframeThresholdMs = everPresented ? 3000 : 8000;
+                long keyframeThresholdMs = everPresented ? 8000 : 12000;
                 if (stalledMs >= keyframeThresholdMs &&
-                    (lastKeyframeRequestMs == 0 || now - lastKeyframeRequestMs >= 3000))
+                    (lastKeyframeRequestMs == 0 || now - lastKeyframeRequestMs >= 8000))
                 {
-                    lastKeyframeRequestMs = now;
-                    if (!keyframeRequestLogged)
+                    if (lastKeyframeRequestMs == 0 || now - lastKeyframeRequestMs >= 60000)
                     {
-                        keyframeRequestLogged = true;
-                        RaiseLog($"[Display] No new frame for {stalledMs / 1000.0:F1}s; requesting keyframe...");
+                        RaiseLog($"[Display] No new frame for {stalledMs / 1000.0:F1}s (frames={presented}, locked={IsIphoneLocked}, dimmed={IsScreenDimmed}, unlocking={IsUnlocking}); requesting keyframe...");
                     }
+                    lastKeyframeRequestMs = now;
                     _ = activeDisplay.RequestKeyframeAsync();
                 }
 
-                long lastRestartMs = Interlocked.Read(ref _lastDisplayRecoveryRestartTickMs);
-                if (allowRecoveryRestart && everPresented && stalledMs >= 9000 && !restartRequested &&
-                    now - lastRestartMs >= 30000)
-                {
-                    restartRequested = true;
-                    Interlocked.Exchange(ref _lastDisplayRecoveryRestartTickMs, now);
-                    RaiseLog("[Display] Screen still frozen; restarting display stream...");
-                    _ = RestartDisplayStreamAsync(activeDisplay);
-                    break;
-                }
+                // Never restart or tear down the stream just because frames stopped arriving: iOS
+                // pauses video when the screen is static/dimmed. Real connection loss is detected by
+                // the HTTP/2 liveness loop, which raises StreamFaulted.
             }
         }
         catch (OperationCanceledException)
         {
         }
-    }
-
-    private async Task RestartDisplayStreamAsync(DisplayMediaStreamSession expected)
-    {
-        if (!await _transitionLock.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false))
-        {
-            return;
-        }
-
-        IphoneSession? session = null;
-        string? failure = null;
-        try
-        {
-            if (_isShuttingDown || !ReferenceEquals(_displaySession, expected))
-            {
-                return;
-            }
-            session = Volatile.Read(ref _session);
-            if (session is null)
-            {
-                return;
-            }
-
-            expected.AccessUnitReceived -= OnVideoAccessUnitReceived;
-            expected.AudioAccessUnitReceived -= OnAudioAccessUnitReceived;
-            _displaySession = null;
-            try { await expected.DisposeAsync().ConfigureAwait(false); } catch { }
-
-            _hasFirstVideoFrame = false;
-            _presenter.ResetStream(preservePrivacyBlur: true);
-            RaiseStateChanged();
-
-            using var restartCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
-            restartCts.CancelAfter(TimeSpan.FromSeconds(6));
-            var fresh = await DisplayMediaStreamSession.StartAsync(session, enableAudio: true, restartCts.Token).ConfigureAwait(false);
-            if (_isShuttingDown || !ReferenceEquals(Volatile.Read(ref _session), session))
-            {
-                try { await fresh.DisposeAsync().ConfigureAwait(false); } catch { }
-                return;
-            }
-
-            _displaySession = fresh;
-            _audioPresenter.ResetStreamBuffer();
-            AttachDisplaySessionEvents(fresh);
-            if (fresh.AudioStartupError is { } audioErr)
-            {
-                RaiseLog($"[Audio] CoreDevice audio stream unavailable: {audioErr}");
-            }
-            _ = Task.Run(() => RunDisplayLockMonitorLoopAsync(fresh, _lifetimeCts.Token));
-            RaiseStateChanged();
-            await fresh.RequestKeyframeAsync().ConfigureAwait(false);
-            RaiseLog("[Display] Screen stream restarted; requested a fresh keyframe.");
-        }
         catch (Exception ex)
         {
-            failure = ex.Message;
-        }
-        finally
-        {
-            _transitionLock.Release();
-        }
-
-        if (failure is not null)
-        {
-            RaiseLog($"[Display] Screen stream restart failed: {failure}");
-            await HandleConnectionLostAsync(
-                "display stream restart failed",
-                "Connection to iPhone lost. Check Wi-Fi and reconnect.",
-                faultedSession: null,
-                expectedSession: session).ConfigureAwait(false);
+            RaiseLog($"[Display] Lock monitor loop failed: {ex.Message}");
         }
     }
 
@@ -2584,7 +2925,8 @@ public sealed class IphoneControllerService : IAsyncDisposable
             au.CodedWidth,
             au.CodedHeight,
             crop,
-            (long)au.RtpTimestamp * 1000L / 9L); // 90 kHz -> 100 ns units
+            (long)au.RtpTimestamp * 1000L / 9L, // 90 kHz -> 100 ns units
+            au.IsKeyframe);
     }
 
     private void CancelInFlightConnect()
@@ -2608,7 +2950,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
                 entry,
                 cachedIconPath,
                 isSilent,
-                onActivated: () => RunOnUi(() => NotificationActivationRequested?.Invoke()),
+                onActivated: () => RunOnUi(() => NotificationActivationRequested?.Invoke(entry.AppIdentifier)),
                 out string? err) &&
             !string.IsNullOrWhiteSpace(err))
         {
@@ -2677,46 +3019,102 @@ public sealed class IphoneControllerService : IAsyncDisposable
         catch (OperationCanceledException)
         {
         }
+        finally
+        {
+            _hidCommandChannel.Writer.TryComplete();
+            while (_hidCommandChannel.Reader.TryRead(out var leftover))
+            {
+                try { await leftover().ConfigureAwait(false); } catch { }
+            }
+        }
     }
 
-    private Task EnqueueHidAsync(Func<Task> action)
+    private Task EnqueueHidAsync(Func<Task> action) =>
+        EnqueueHidCoreAsync(action, allowDropWhenFull: false);
+
+    // Best-effort enqueue for coalescible samples (pointer moves, scroll steps). Returns a
+    // completed task when the queue is full; the newer sample supersedes the dropped one.
+    private Task TryEnqueueHidAsync(Func<Task> action) =>
+        EnqueueHidCoreAsync(action, allowDropWhenFull: true);
+
+    private async Task EnqueueHidCoreAsync(Func<Task> action, bool allowDropWhenFull)
     {
         if (_isShuttingDown || _lifetimeCts.IsCancellationRequested)
         {
-            return Task.CompletedTask;
+            return;
         }
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_hidCommandChannel.Writer.TryWrite(async () =>
+        Func<Task> wrapped = async () =>
         {
             try
             {
+                if (_isShuttingDown || _lifetimeCts.IsCancellationRequested)
+                {
+                    return;
+                }
                 await action().ConfigureAwait(false);
-                tcs.TrySetResult();
             }
             catch (Exception ex)
             {
                 RaiseLog($"[HID] Command failed: {ex.Message}");
-                tcs.TrySetException(ex);
             }
-        }))
+            finally
+            {
+                // Always complete successfully: most callers fire-and-forget, and faulting a
+                // discarded task would raise UnobservedTaskException during shutdown.
+                tcs.TrySetResult();
+            }
+        };
+
+        if (allowDropWhenFull)
+        {
+            if (!_hidCommandChannel.Writer.TryWrite(wrapped))
+            {
+                tcs.TrySetResult();
+            }
+            return;
+        }
+
+        try
+        {
+            await _hidCommandChannel.Writer.WriteAsync(wrapped, _lifetimeCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
         {
             tcs.TrySetResult();
+            return;
         }
-        return tcs.Task;
+        catch (System.Threading.Channels.ChannelClosedException)
+        {
+            tcs.TrySetResult();
+            return;
+        }
+        await tcs.Task.ConfigureAwait(false);
     }
 
     private async Task SafeHidAsync(Func<Task> action)
     {
-        try
+        await SafeHidAsync<bool>(async () =>
         {
             await action().ConfigureAwait(false);
+            return true;
+        }).ConfigureAwait(false);
+    }
+
+    private async Task<T> SafeHidAsync<T>(Func<Task<T>> action)
+    {
+        try
+        {
+            return await action().ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_isShuttingDown)
         {
+            return default!;
         }
         catch (Exception ex)
         {
             RaiseLog($"[HID] {ex.Message}");
+            return default!;
         }
     }
 
@@ -2813,7 +3211,7 @@ public sealed class IphoneControllerService : IAsyncDisposable
         try { _preferences.Dispose(); } catch { }
         _syntheticPastes.Reset();
         try { await _sessionLog.DisposeAsync().ConfigureAwait(false); } catch { }
-        try { _transitionLock.Dispose(); } catch { }
-        _lifetimeCts.Dispose();
+        // Lifetime CTS and transition lock are intentionally not disposed: fire-and-forget UI
+        // and retry tasks may still read _lifetimeCts.Token or release the lock during shutdown.
     }
 }

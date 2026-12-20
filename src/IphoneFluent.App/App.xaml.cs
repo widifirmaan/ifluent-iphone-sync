@@ -113,6 +113,13 @@ public partial class App : Application
     private static void OnXamlUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
         LogCrash("XAML UnhandledException", e.Exception ?? new Exception(e.Message));
+        // A handled XAML exception must not tear down a live mirroring session: the app can keep
+        // running after a failed UI action, and exiting here also loses the pairing state.
+        if (e.Exception is not null)
+        {
+            e.Handled = true;
+            return;
+        }
         ShutdownActiveControllerOnExit();
     }
 
@@ -132,7 +139,9 @@ public partial class App : Application
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IphoneFluent");
             Directory.CreateDirectory(dir);
             string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {kind}: {ex}{Environment.NewLine}";
-            File.AppendAllText(Path.Combine(dir, "session.log"), line, Encoding.UTF8);
+            // Crash log is a separate file: session.log is owned by SessionLogWriter's rotation,
+            // and two writers on one path truncate each other.
+            File.AppendAllText(Path.Combine(dir, "crash.log"), line, Encoding.UTF8);
         }
         catch
         {

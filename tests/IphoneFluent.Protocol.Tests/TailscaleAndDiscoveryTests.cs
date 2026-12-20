@@ -279,31 +279,10 @@ public class TailscaleAndDiscoveryTests
     public async Task ConnectWifiAsync_WhenLanIsUnreachable_FallsBackToTailscaleAndHonorsPhases()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), "IphoneFluentTsFallback_" + Guid.NewGuid().ToString("N"));
-        // Use 127.0.0.2 for mock Tailscale and 127.0.0.1 for unreachable LAN.
-        var tsListener = new System.Net.Sockets.TcpListener(IPAddress.Parse("127.0.0.2"), 0);
-        tsListener.Start();
-        int tsPort = ((IPEndPoint)tsListener.LocalEndpoint).Port;
-
-        // Bind-and-close same port? Instead, pick one unused port on 127.0.0.1, or use a known free 49152..49172 port on 127.0.0.2.
-        // Better yet: bind tsListener on 127.0.0.2:tsPort AND ensure 127.0.0.1:tsPort is NOT listening (Wait - use ScanOpenRemotePairingPortAsync on 127.0.0.2!).
-        tsListener.Stop();
-
-        System.Net.Sockets.TcpListener? openTsListener = null;
-        ushort chosenPort = 0;
-        for (ushort candidate = 49155; candidate <= 49172; candidate++)
-        {
-            try
-            {
-                var probe = new System.Net.Sockets.TcpListener(IPAddress.Parse("127.0.0.2"), candidate);
-                probe.Start();
-                openTsListener = probe;
-                chosenPort = candidate;
-                break;
-            }
-            catch
-            {
-            }
-        }
+        // Use 127.0.0.2 for mock Tailscale listener and 127.0.0.3 (unreachable loopback IP) for LAN.
+        var openTsListener = new System.Net.Sockets.TcpListener(IPAddress.Parse("127.0.0.2"), 0);
+        openTsListener.Start();
+        ushort chosenPort = (ushort)((IPEndPoint)openTsListener.LocalEndpoint).Port;
 
         try
         {
@@ -317,7 +296,7 @@ public class TailscaleAndDiscoveryTests
                 Udid = "00000000-FALLBACK-TEST",
                 DeviceName = "TestPhone",
                 LastWifiIp = "127.0.0.3",
-                LastWifiPort = 59997,
+                LastWifiPort = chosenPort,
                 RemotePairingIdentity = new RemotePairingIdentity(
                     "HOST-UUID",
                     new byte[32],
@@ -326,19 +305,16 @@ public class TailscaleAndDiscoveryTests
                     null)
             };
 
-            if (openTsListener is not null)
+            _ = Task.Run(async () =>
             {
-                _ = Task.Run(async () =>
+                try
                 {
-                    try
-                    {
-                        using var cli = await openTsListener.AcceptTcpClientAsync();
-                    }
-                    catch
-                    {
-                    }
-                });
-            }
+                    using var cli = await openTsListener.AcceptTcpClientAsync();
+                }
+                catch
+                {
+                }
+            });
 
             await Assert.ThrowsAnyAsync<Exception>(() =>
                 orch.ConnectWifiAsync(
@@ -354,12 +330,9 @@ public class TailscaleAndDiscoveryTests
             int searchIdx = phases.FindIndex(x => x.Phase == ConnectionPhase.SearchingWifi);
             Assert.True(searchIdx >= 0, "Expected SearchingWifi phase before discovery completes.");
 
-            if (chosenPort > 0)
-            {
-                int connectIdx = phases.FindIndex(x => x.Phase == ConnectionPhase.ConnectingWifi);
-                Assert.True(connectIdx > searchIdx, "Expected ConnectingWifi phase ONLY after Tailscale fallback found open port.");
-                Assert.Contains("Pairing via Tailscale", phases[connectIdx].Msg, StringComparison.Ordinal);
-            }
+            int connectIdx = phases.FindIndex(x => x.Phase == ConnectionPhase.ConnectingWifi);
+            Assert.True(connectIdx > searchIdx, "Expected ConnectingWifi phase ONLY after Tailscale fallback found open port.");
+            Assert.Contains("Pairing via Tailscale", phases[connectIdx].Msg, StringComparison.Ordinal);
         }
         finally
         {

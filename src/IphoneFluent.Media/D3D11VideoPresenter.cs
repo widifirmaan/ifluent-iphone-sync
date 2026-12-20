@@ -58,6 +58,8 @@ public sealed class D3D11VideoPresenter : IDisposable
     private ID3D11VideoContext? _videoContext;
     private IMFDXGIDeviceManager? _dxgiManager;
     private IDXGISwapChain1? _swapChain;
+    private nint _panelIUnknown;
+    private SynchronizationContext? _uiContext;
 
     // Panel sizing (physical pixels) & DPI
     private uint _panelWidth = 1080;
@@ -68,6 +70,13 @@ public sealed class D3D11VideoPresenter : IDisposable
     private ID3D11VideoProcessorEnumerator? _vpEnumerator;
     private ID3D11VideoProcessor? _videoProcessor;
     private ID3D11VideoProcessorOutputView? _outputView;
+    private ID3D11VideoProcessorInputView? _cachedInputView;
+    private nint _cachedInputViewTexture;
+    private uint _cachedInputViewSubresource;
+    private bool _vpStreamStateValid;
+    private int _vpSrcL, _vpSrcT, _vpSrcR, _vpSrcB;
+    private int _vpDstL, _vpDstT, _vpDstR, _vpDstB;
+    private int _vpRotationDegrees = -1;
     private ID3D11Texture2D? _cpuNv12Texture;
     private ID3D11Texture2D? _lastRenderedTexture;
     private ID3D11Texture2D? _lastNonBlackTexture;
@@ -386,8 +395,27 @@ public sealed class D3D11VideoPresenter : IDisposable
         }
     }
 
+    private bool _decoderNeedsKeyframe;
+    private long _lastKeyframeRequestTickMs;
+
+    private bool IsKeyframeRequestDueLocked()
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastKeyframeRequestTickMs < 500)
+        {
+            return false;
+        }
+        _lastKeyframeRequestTickMs = now;
+        return true;
+    }
+
     public event EventHandler<(uint Width, uint Height)>? FrameSizeChanged;
     public event Action<bool>? ExternalLockStateChanged;
+    /// <summary>
+    /// Raised when the decoder was reset (corrupt AU, stream change, device loss) so the caller
+    /// can request a fresh keyframe; without one the mirror stays frozen on the last frame.
+    /// </summary>
+    public event Action? KeyframeNeeded;
 
     public bool IsExternalBlackScreenLocked
     {
@@ -522,33 +550,25 @@ public sealed class D3D11VideoPresenter : IDisposable
             _panelWidth = Math.Max(16u, pixelWidth);
             _panelHeight = Math.Max(16u, pixelHeight);
             _dpiScale = Math.Max(0.5f, dpiScale);
+            _uiContext = SynchronizationContext.Current ?? _uiContext;
 
+            if (_panelIUnknown != swapChainPanelIUnknown)
+            {
+                if (_panelIUnknown != nint.Zero)
+                {
+                    try { Marshal.Release(_panelIUnknown); } catch { }
+                }
+                // Hold our own reference: the panel can be destroyed while device-loss rebuilds
+                // still use the stored pointer.
+                Marshal.AddRef(swapChainPanelIUnknown);
+                _panelIUnknown = swapChainPanelIUnknown;
+            }
             if (_swapChain is null)
             {
-                using IDXGIDevice dxgiDevice = _device!.QueryInterface<IDXGIDevice>();
-                using IDXGIAdapter adapter = dxgiDevice.GetAdapter();
-                using IDXGIFactory2 factory = adapter.GetParent<IDXGIFactory2>();
-
-                var desc = new SwapChainDescription1(
-                    width: _panelWidth,
-                    height: _panelHeight,
-                    format: Format.B8G8R8A8_UNorm,
-                    stereo: false,
-                    bufferUsage: Usage.RenderTargetOutput,
-                    bufferCount: 2,
-                    scaling: Scaling.Stretch,
-                    swapEffect: SwapEffect.FlipSequential,
-                    alphaMode: AlphaMode.Ignore,
-                    flags: SwapChainFlags.None)
-                {
-                    SampleDescription = new SampleDescription(1, 0),
-                };
-
-                _swapChain = factory.CreateSwapChainForComposition(_device, desc, null);
-                ApplyDpiTransformLocked();
+                CreateSwapChainLocked();
             }
 
-            BindSwapChainToPanel(swapChainPanelIUnknown, _swapChain);
+            BindSwapChainToPanel(swapChainPanelIUnknown, _swapChain!);
             if (_privacyBlurred)
             {
                 RenderBlurredSwapChainLocked();
@@ -596,7 +616,26 @@ public sealed class D3D11VideoPresenter : IDisposable
 
             if (_swapChain is null)
             {
-                return;
+                if (_panelIUnknown != nint.Zero)
+                {
+                    // Self-heal after a failed device-loss rebuild: recreate device + swapchain.
+                    try
+                    {
+                        EnsureD3D11Initialized();
+                        CreateSwapChainLocked();
+                        if (_swapChain is not null)
+                        {
+                            BindOrSchedulePanelBindLocked(_swapChain);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (_swapChain is null)
+                {
+                    return;
+                }
             }
 
             _outputView?.Dispose();
@@ -604,7 +643,14 @@ public sealed class D3D11VideoPresenter : IDisposable
             _vpOutputWidth = 0;
             _vpOutputHeight = 0;
 
-            _swapChain.ResizeBuffers(2, _panelWidth, _panelHeight, Format.B8G8R8A8_UNorm, SwapChainFlags.None);
+            Result resize = _swapChain.ResizeBuffers(2, _panelWidth, _panelHeight, Format.B8G8R8A8_UNorm, SwapChainFlags.None);
+            if (resize.Failure)
+            {
+                // A failed resize leaves the swapchain unusable; drop the device so the next
+                // frame rebuilds everything instead of presenting into a dead swapchain.
+                HandleDeviceLossLocked();
+                return;
+            }
             ApplyDpiTransformLocked();
             if (_privacyBlurred)
             {
@@ -694,6 +740,8 @@ public sealed class D3D11VideoPresenter : IDisposable
             _manualRotationDegrees = 0;
             _framesDecoded = 0;
             _framesPresented = 0;
+            _decoderNeedsKeyframe = false;
+            _lastKeyframeRequestTickMs = 0;
             _edgeBaseWidth = 0;
             _edgeBaseHeight = 0;
             _observedMaxRight = 0;
@@ -721,7 +769,8 @@ public sealed class D3D11VideoPresenter : IDisposable
         uint codedWidth,
         uint codedHeight,
         VideoCropRect crop = default,
-        long sampleTimeHns = 0)
+        long sampleTimeHns = 0,
+        bool isKeyframe = true)
     {
         if (annexBData is null || annexBData.Length == 0)
         {
@@ -731,6 +780,7 @@ public sealed class D3D11VideoPresenter : IDisposable
         (uint Width, uint Height)? notifySize = null;
         bool? notifyExternalLock = null;
         bool presentedAny = false;
+        bool needsKeyframe = false;
 
         lock (_sync)
         {
@@ -753,32 +803,61 @@ public sealed class D3D11VideoPresenter : IDisposable
                 {
                     return false;
                 }
+                _decoderNeedsKeyframe = true;
             }
 
-            try
+            bool skipDecode = false;
+            if (_decoderNeedsKeyframe && !isKeyframe)
             {
-                using IMFSample inputSample = CreateInputSample(annexBData, sampleTimeHns);
+                // A freshly configured or reset decoder has no reference frame; feeding P-frames
+                // produces garbage or nothing. Ask for a keyframe and drop until one arrives.
+                needsKeyframe = IsKeyframeRequestDueLocked();
+                skipDecode = true;
+            }
+            else
+            {
+                _decoderNeedsKeyframe = false;
+                if (isKeyframe)
+                {
+                    _lastKeyframeRequestTickMs = 0;
+                }
+            }
+
+            if (!skipDecode)
+            {
                 try
                 {
-                    _decoder!.ProcessInput(0, inputSample, 0);
-                }
-                catch (SharpGenException ex) when (ex.ResultCode == MfResultCode.Notaccepting)
-                {
-                    // Drain pending output frames first, then retry input once.
-                    presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize, ref notifyExternalLock);
-                    _decoder!.ProcessInput(0, inputSample, 0);
-                }
+                    using IMFSample inputSample = CreateInputSample(annexBData, sampleTimeHns);
+                    try
+                    {
+                        _decoder?.ProcessInput(0, inputSample, 0);
+                    }
+                    catch (SharpGenException ex) when (ex.ResultCode == MfResultCode.Notaccepting)
+                    {
+                        // Drain pending output frames first, then retry input once.
+                        presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize, ref notifyExternalLock);
+                        _decoder?.ProcessInput(0, inputSample, 0);
+                    }
 
-                presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize, ref notifyExternalLock);
+                    presentedAny |= DrainOutputFramesLocked(targetW, targetH, crop, ref notifySize, ref notifyExternalLock);
+                }
+                catch (SharpGenException)
+                {
+                    // A corrupt or non-decodable access unit must not kill the receive loop.
+                    // Reset the decoder so the next keyframe can resume playback.
+                    ReleaseDecoderLocked();
+                    ReleaseVideoProcessorLocked();
+                    _decoderNeedsKeyframe = true;
+                    needsKeyframe = IsKeyframeRequestDueLocked();
+                }
             }
-            catch (SharpGenException)
-            {
-                // A corrupt or non-decodable access unit must not kill the receive loop.
-                // Reset the decoder so the next keyframe can resume playback.
-                ReleaseDecoderLocked();
-                ReleaseVideoProcessorLocked();
-                return false;
-            }
+        }
+
+        if (needsKeyframe)
+        {
+            // A reset decoder cannot decode P-frames; ask the iPhone for a keyframe immediately
+            // instead of waiting for the stall watchdog, which froze the mirror for seconds.
+            try { KeyframeNeeded?.Invoke(); } catch { }
         }
 
         if (notifySize.HasValue)
@@ -804,6 +883,11 @@ public sealed class D3D11VideoPresenter : IDisposable
 
         for (int iteration = 0; iteration < 16; iteration++)
         {
+            if (_decoder is null)
+            {
+                break;
+            }
+
             OutputDataBuffer outputBuffer = new()
             {
                 StreamID = 0,
@@ -820,7 +904,7 @@ public sealed class D3D11VideoPresenter : IDisposable
 
             try
             {
-                Result result = _decoder!.ProcessOutput(
+                Result result = _decoder.ProcessOutput(
                     ProcessOutputFlags.None,
                     1,
                     ref outputBuffer,
@@ -844,6 +928,10 @@ public sealed class D3D11VideoPresenter : IDisposable
                 }
 
                 using IMFSample? decodedSample = outputBuffer.Sample ?? rentedSample;
+                if (!ReferenceEquals(rentedSample, decodedSample))
+                {
+                    rentedSample?.Dispose();
+                }
                 rentedSample = null;
                 if (decodedSample is null)
                 {
@@ -862,7 +950,10 @@ public sealed class D3D11VideoPresenter : IDisposable
             }
             catch (SharpGenException ex) when (ex.ResultCode == MfResultCode.TransformStreamChange)
             {
-                SelectNv12OutputTypeLocked(_decoder!);
+                if (_decoder is not null)
+                {
+                    SelectNv12OutputTypeLocked(_decoder);
+                }
                 ReleaseVideoProcessorLocked();
             }
             finally
@@ -1076,48 +1167,69 @@ public sealed class D3D11VideoPresenter : IDisposable
                 },
             };
 
-            _videoDevice.CreateVideoProcessorInputView(texture, _vpEnumerator, inViewDesc, out ID3D11VideoProcessorInputView inputView);
+            nint textureNative = texture.NativePointer;
+            if (_cachedInputView is null ||
+                _cachedInputViewTexture != textureNative ||
+                _cachedInputViewSubresource != subresourceIndex)
+            {
+                _videoDevice.CreateVideoProcessorInputView(texture, _vpEnumerator, inViewDesc, out ID3D11VideoProcessorInputView newInputView);
+                _cachedInputView?.Dispose();
+                _cachedInputView = newInputView;
+                _cachedInputViewTexture = textureNative;
+                _cachedInputViewSubresource = subresourceIndex;
+            }
+            ID3D11VideoProcessorInputView inputView = _cachedInputView;
             RawRect dstRect = ComputeAspectFitRect(effW, effH, _panelWidth, _panelHeight);
-            using (inputView)
             {
                 var srcRect = new RawRect(activeLeft, activeTop, activeRight, activeBottom);
                 var targetRect = new RawRect(0, 0, (int)_panelWidth, (int)_panelHeight);
 
-                var vpRot = _manualRotationDegrees switch
+                if (!_vpStreamStateValid ||
+                    _vpSrcL != srcRect.Left || _vpSrcT != srcRect.Top || _vpSrcR != srcRect.Right || _vpSrcB != srcRect.Bottom ||
+                    _vpDstL != dstRect.Left || _vpDstT != dstRect.Top || _vpDstR != dstRect.Right || _vpDstB != dstRect.Bottom ||
+                    _vpRotationDegrees != _manualRotationDegrees)
                 {
-                    90 => Vortice.Direct3D11.VideoProcessorRotation.Rotation90,
-                    180 => Vortice.Direct3D11.VideoProcessorRotation.Rotation180,
-                    270 => Vortice.Direct3D11.VideoProcessorRotation.Rotation270,
-                    _ => Vortice.Direct3D11.VideoProcessorRotation.Identity
-                };
-                try
-                {
-                    _videoContext.VideoProcessorSetStreamRotation(_videoProcessor, 0, vpRot != Vortice.Direct3D11.VideoProcessorRotation.Identity, vpRot);
-                }
-                catch
-                {
-                }
+                    _vpSrcL = srcRect.Left; _vpSrcT = srcRect.Top; _vpSrcR = srcRect.Right; _vpSrcB = srcRect.Bottom;
+                    _vpDstL = dstRect.Left; _vpDstT = dstRect.Top; _vpDstR = dstRect.Right; _vpDstB = dstRect.Bottom;
 
-                _videoContext.VideoProcessorSetStreamFrameFormat(_videoProcessor, 0, VideoFrameFormat.Progressive);
-                _videoContext.VideoProcessorSetStreamColorSpace(_videoProcessor, 0, new VideoProcessorColorSpace
-                {
-                    Usage = 0u,
-                    RGB_Range = 0u,
-                    YCbCr_Matrix = 1u,     // BT.709 (VideoToolbox iOS default for >= 720p)
-                    YCbCr_xvYCC = 0u,
-                    Nominal_Range = 1u,    // Studio 16..235
-                });
-                _videoContext.VideoProcessorSetOutputColorSpace(_videoProcessor, new VideoProcessorColorSpace
-                {
-                    Usage = 0u,
-                    RGB_Range = 0u,        // Full 0..255 sRGB backbuffer
-                    YCbCr_Matrix = 1u,
-                    YCbCr_xvYCC = 0u,
-                    Nominal_Range = 2u,
-                });
-                _videoContext.VideoProcessorSetStreamSourceRect(_videoProcessor, 0, true, srcRect);
-                _videoContext.VideoProcessorSetStreamDestRect(_videoProcessor, 0, true, dstRect);
-                _videoContext.VideoProcessorSetOutputTargetRect(_videoProcessor, true, targetRect);
+                    var vpRot = _manualRotationDegrees switch
+                    {
+                        90 => Vortice.Direct3D11.VideoProcessorRotation.Rotation90,
+                        180 => Vortice.Direct3D11.VideoProcessorRotation.Rotation180,
+                        270 => Vortice.Direct3D11.VideoProcessorRotation.Rotation270,
+                        _ => Vortice.Direct3D11.VideoProcessorRotation.Identity
+                    };
+                    try
+                    {
+                        _videoContext.VideoProcessorSetStreamRotation(_videoProcessor, 0, vpRot != Vortice.Direct3D11.VideoProcessorRotation.Identity, vpRot);
+                    }
+                    catch
+                    {
+                    }
+
+                    _videoContext.VideoProcessorSetStreamFrameFormat(_videoProcessor, 0, VideoFrameFormat.Progressive);
+                    _videoContext.VideoProcessorSetStreamColorSpace(_videoProcessor, 0, new VideoProcessorColorSpace
+                    {
+                        Usage = 0u,
+                        RGB_Range = 0u,
+                        YCbCr_Matrix = 1u,     // BT.709 (VideoToolbox iOS default for >= 720p)
+                        YCbCr_xvYCC = 0u,
+                        Nominal_Range = 1u,    // Studio 16..235
+                    });
+                    _videoContext.VideoProcessorSetOutputColorSpace(_videoProcessor, new VideoProcessorColorSpace
+                    {
+                        Usage = 0u,
+                        RGB_Range = 0u,        // Full 0..255 sRGB backbuffer
+                        YCbCr_Matrix = 1u,
+                        YCbCr_xvYCC = 0u,
+                        Nominal_Range = 2u,
+                    });
+                    _videoContext.VideoProcessorSetStreamSourceRect(_videoProcessor, 0, true, srcRect);
+                    _videoContext.VideoProcessorSetStreamDestRect(_videoProcessor, 0, true, dstRect);
+                    _videoContext.VideoProcessorSetOutputTargetRect(_videoProcessor, true, targetRect);
+                    _vpRotationDegrees = _manualRotationDegrees;
+                    _vpStreamStateValid = true;
+                }
 
                 var stream = new VideoProcessorStream
                 {
@@ -1129,7 +1241,8 @@ public sealed class D3D11VideoPresenter : IDisposable
                     InputSurface = inputView,
                 };
 
-                _videoContext.VideoProcessorBlt(_videoProcessor, _outputView, 0, 1, new[] { stream });
+                VideoProcessorStream[] streams = [stream];
+                _videoContext.VideoProcessorBlt(_videoProcessor, _outputView, 0, 1, streams);
             }
 
             if (!hasSwAnalysis && !_lumaProbePendingRead && IsLockProbeDueLocked(now))
@@ -1157,7 +1270,12 @@ public sealed class D3D11VideoPresenter : IDisposable
                 }
             }
 
-            _swapChain.Present(0, PresentFlags.None);
+            Result present = _swapChain.Present(0, PresentFlags.None);
+            if (present.Failure)
+            {
+                HandleDeviceLossLocked();
+                return false;
+            }
             _framesPresented++;
             return true;
         }
@@ -1310,6 +1428,13 @@ public sealed class D3D11VideoPresenter : IDisposable
             FeatureLevel.Level_11_0,
             FeatureLevel.Level_10_1,
         };
+        // 11_1 is rejected outright on some drivers/older OS builds; retrying the identical list
+        // fails again, so the fallback lists must drop 11_1.
+        FeatureLevel[] legacyLevels =
+        {
+            FeatureLevel.Level_11_0,
+            FeatureLevel.Level_10_1,
+        };
 
         Result hr = D3D11.D3D11CreateDevice(
             nint.Zero,
@@ -1325,8 +1450,21 @@ public sealed class D3D11VideoPresenter : IDisposable
             D3D11.D3D11CreateDevice(
                 nint.Zero,
                 DriverType.Hardware,
-                DeviceCreationFlags.BgraSupport,
-                levels,
+                DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
+                legacyLevels,
+                out dev,
+                out ctx);
+        }
+
+        if (dev is null || ctx is null)
+        {
+            // Last resort: the software rasterizer, so a broken GPU driver degrades instead of
+            // leaving the mirror window permanently black.
+            D3D11.D3D11CreateDevice(
+                nint.Zero,
+                DriverType.Warp,
+                DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
+                legacyLevels,
                 out dev,
                 out ctx);
         }
@@ -1358,6 +1496,168 @@ public sealed class D3D11VideoPresenter : IDisposable
         IMFDXGIDeviceManager manager = MediaFactory.MFCreateDXGIDeviceManager();
         manager.ResetDevice(_device);
         _dxgiManager = manager;
+    }
+
+    private void CreateSwapChainLocked()
+    {
+        using IDXGIDevice dxgiDevice = _device!.QueryInterface<IDXGIDevice>();
+        using IDXGIAdapter adapter = dxgiDevice.GetAdapter();
+        using IDXGIFactory2 factory = adapter.GetParent<IDXGIFactory2>();
+
+        var desc = new SwapChainDescription1(
+            width: _panelWidth,
+            height: _panelHeight,
+            format: Format.B8G8R8A8_UNorm,
+            stereo: false,
+            bufferUsage: Usage.RenderTargetOutput,
+            bufferCount: 2,
+            scaling: Scaling.Stretch,
+            swapEffect: SwapEffect.FlipSequential,
+            alphaMode: AlphaMode.Ignore,
+            flags: SwapChainFlags.None)
+        {
+            SampleDescription = new SampleDescription(1, 0),
+        };
+
+        _swapChain = factory.CreateSwapChainForComposition(_device, desc, null);
+        // Sub-frame presentation latency: keep at most one queued frame on the swapchain and
+        // the DXGI device instead of the default 3-frame queue (~50 ms at 60 fps).
+        try
+        {
+            using IDXGISwapChain2 sc2 = _swapChain.QueryInterface<IDXGISwapChain2>();
+            sc2.MaximumFrameLatency = 1;
+        }
+        catch
+        {
+            // IDXGISwapChain2 unavailable on very old runtimes.
+        }
+        try
+        {
+            using IDXGIDevice1 dev1 = _device.QueryInterface<IDXGIDevice1>();
+            dev1.MaximumFrameLatency = 1;
+        }
+        catch
+        {
+        }
+        ApplyDpiTransformLocked();
+    }
+
+    /// <summary>
+    /// Drops every device-dependent object after a driver reset (device removed, Present or
+    /// ResizeBuffers failure) so the next frame rebuilds the pipeline instead of presenting into
+    /// a dead swapchain and freezing the mirror forever.
+    /// </summary>
+    private void HandleDeviceLossLocked()
+    {
+        ReleaseDecoderLocked();
+        ReleaseVideoProcessorLocked();
+
+        _blurredTinyTexture?.Dispose();
+        _blurredTinyTexture = null;
+        _lumaProbeRt?.Dispose();
+        _lumaProbeRt = null;
+        for (int i = 0; i < _lumaProbeStaging.Length; i++)
+        {
+            _lumaProbeStaging[i]?.Dispose();
+            _lumaProbeStaging[i] = null;
+        }
+        _lumaProbeEnum?.Dispose();
+        _lumaProbeEnum = null;
+        _lumaProbeVp?.Dispose();
+        _lumaProbeVp = null;
+        _lumaProbePendingRead = false;
+        _edgeRightRt?.Dispose();
+        _edgeRightRt = null;
+        _edgeRightStaging?.Dispose();
+        _edgeRightStaging = null;
+        _edgeBottomRt?.Dispose();
+        _edgeBottomRt = null;
+        _edgeBottomStaging?.Dispose();
+        _edgeBottomStaging = null;
+        _cpuNv12Texture?.Dispose();
+        _cpuNv12Texture = null;
+        _lastRenderedTexture?.Dispose();
+        _lastRenderedTexture = null;
+        _lastNonBlackTexture?.Dispose();
+        _lastNonBlackTexture = null;
+        _captureStagingTexture?.Dispose();
+        _captureStagingTexture = null;
+
+        _swapChain?.Dispose();
+        _swapChain = null;
+        _dxgiManager?.Dispose();
+        _dxgiManager = null;
+        _videoContext?.Dispose();
+        _videoContext = null;
+        _videoDevice?.Dispose();
+        _videoDevice = null;
+        _multithread?.Dispose();
+        _multithread = null;
+        _context?.Dispose();
+        _context = null;
+        _device?.Dispose();
+        _device = null;
+        _framesPresented = 0;
+        _consecutiveBlackFrames = 0;
+
+        try
+        {
+            EnsureD3D11Initialized();
+            if (_panelIUnknown != nint.Zero)
+            {
+                CreateSwapChainLocked();
+                if (_swapChain is not null)
+                {
+                    BindOrSchedulePanelBindLocked(_swapChain);
+                }
+            }
+        }
+        catch
+        {
+            // Failed rebuild: drop device state so a later AttachPanel/SubmitFrame can retry
+            // instead of leaving a non-null device with a null swapchain (permanent black).
+            _swapChain?.Dispose();
+            _swapChain = null;
+            _dxgiManager?.Dispose();
+            _dxgiManager = null;
+            _videoContext?.Dispose();
+            _videoContext = null;
+            _videoDevice?.Dispose();
+            _videoDevice = null;
+            _multithread?.Dispose();
+            _multithread = null;
+            _context?.Dispose();
+            _context = null;
+            _device?.Dispose();
+            _device = null;
+        }
+    }
+
+    private void BindOrSchedulePanelBindLocked(IDXGISwapChain1 swapChain)
+    {
+        nint panel = _panelIUnknown;
+        if (panel == nint.Zero)
+        {
+            return;
+        }
+        if (_uiContext is null || ReferenceEquals(SynchronizationContext.Current, _uiContext))
+        {
+            BindSwapChainToPanel(panel, swapChain);
+            return;
+        }
+        // BindSwapChainToPanel touches the XAML visual tree and must run on the UI thread;
+        // posting avoids deadlocking the UI thread if it is waiting on _sync.
+        _uiContext.Post(_ =>
+        {
+            lock (_sync)
+            {
+                if (_disposed || !ReferenceEquals(_swapChain, swapChain) || _panelIUnknown == nint.Zero)
+                {
+                    return;
+                }
+                try { BindSwapChainToPanel(_panelIUnknown, swapChain); } catch { }
+            }
+        }, null);
     }
 
     private void EnsureVideoProcessorLocked(uint inputWidth, uint inputHeight, uint outputWidth, uint outputHeight)
@@ -1393,23 +1693,37 @@ public sealed class D3D11VideoPresenter : IDisposable
         };
 
         _videoDevice.CreateVideoProcessorEnumerator(ref contentDesc, out ID3D11VideoProcessorEnumerator enumerator);
-        _videoDevice.CreateVideoProcessor(enumerator, 0, out ID3D11VideoProcessor processor);
-
-        using ID3D11Texture2D backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
-        var outViewDesc = new VideoProcessorOutputViewDescription
+        try
         {
-            ViewDimension = VideoProcessorOutputViewDimension.Texture2D,
-            Texture2D = new Texture2DVideoProcessorOutputView { MipSlice = 0 },
-        };
-        _videoDevice.CreateVideoProcessorOutputView(backBuffer, enumerator, outViewDesc, out ID3D11VideoProcessorOutputView outView);
-
-        _vpEnumerator = enumerator;
-        _videoProcessor = processor;
-        _outputView = outView;
-        _vpInputWidth = inputWidth;
-        _vpInputHeight = inputHeight;
-        _vpOutputWidth = outputWidth;
-        _vpOutputHeight = outputHeight;
+            _videoDevice.CreateVideoProcessor(enumerator, 0, out ID3D11VideoProcessor processor);
+            try
+            {
+                using ID3D11Texture2D backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
+                var outViewDesc = new VideoProcessorOutputViewDescription
+                {
+                    ViewDimension = VideoProcessorOutputViewDimension.Texture2D,
+                    Texture2D = new Texture2DVideoProcessorOutputView { MipSlice = 0 },
+                };
+                _videoDevice.CreateVideoProcessorOutputView(backBuffer, enumerator, outViewDesc, out ID3D11VideoProcessorOutputView outView);
+                _vpEnumerator = enumerator;
+                _videoProcessor = processor;
+                _outputView = outView;
+                _vpInputWidth = inputWidth;
+                _vpInputHeight = inputHeight;
+                _vpOutputWidth = outputWidth;
+                _vpOutputHeight = outputHeight;
+            }
+            catch
+            {
+                processor.Dispose();
+                throw;
+            }
+        }
+        catch
+        {
+            enumerator.Dispose();
+            throw;
+        }
     }
 
     private bool ConfigureDecoderLocked(bool isHevc, uint width, uint height)
@@ -1476,9 +1790,12 @@ public sealed class D3D11VideoPresenter : IDisposable
             inputType.Set(MediaTypeAttributeKeys.FrameRate, (60UL << 32) | 1UL);
             activated.SetInputType(0, inputType, 0);
 
+            // Stride fallback in SelectNv12OutputTypeLocked derives from decoder width.
+            _decoderWidth = width;
             if (!SelectNv12OutputTypeLocked(activated))
             {
                 activated.Dispose();
+                _decoderWidth = 0;
                 return false;
             }
 
@@ -1604,9 +1921,9 @@ public sealed class D3D11VideoPresenter : IDisposable
     private static IMFSample CreateInputSample(byte[] annexBData, long sampleTimeHns)
     {
         IMFSample sample = MediaFactory.MFCreateSample();
-        IMFMediaBuffer buffer = MediaFactory.MFCreateMemoryBuffer(annexBData.Length);
         try
         {
+            using IMFMediaBuffer buffer = MediaFactory.MFCreateMemoryBuffer(annexBData.Length);
             buffer.Lock(out nint dstPtr, out _, out _);
             try
             {
@@ -1625,18 +1942,27 @@ public sealed class D3D11VideoPresenter : IDisposable
             }
             return sample;
         }
-        finally
+        catch
         {
-            buffer.Dispose();
+            sample.Dispose();
+            throw;
         }
     }
 
     private static IMFSample AllocateOutputSample(int byteSize)
     {
         IMFSample sample = MediaFactory.MFCreateSample();
-        using IMFMediaBuffer buffer = MediaFactory.MFCreateMemoryBuffer(Math.Max(4096, byteSize));
-        sample.AddBuffer(buffer);
-        return sample;
+        try
+        {
+            using IMFMediaBuffer buffer = MediaFactory.MFCreateMemoryBuffer(Math.Max(4096, byteSize));
+            sample.AddBuffer(buffer);
+            return sample;
+        }
+        catch
+        {
+            sample.Dispose();
+            throw;
+        }
     }
 
     private void ApplyDpiTransformLocked()
@@ -1669,10 +1995,17 @@ public sealed class D3D11VideoPresenter : IDisposable
         try
         {
             var panelNative = (ISwapChainPanelNative)Marshal.GetObjectForIUnknown(panelNativePtr);
-            int setHr = panelNative.SetSwapChain(swapChain.NativePointer);
-            if (setHr != 0)
+            try
             {
-                throw new InvalidOperationException($"ISwapChainPanelNative.SetSwapChain failed: 0x{setHr:X8}");
+                int setHr = panelNative.SetSwapChain(swapChain.NativePointer);
+                if (setHr != 0)
+                {
+                    throw new InvalidOperationException($"ISwapChainPanelNative.SetSwapChain failed: 0x{setHr:X8}");
+                }
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(panelNative);
             }
         }
         finally
@@ -1750,6 +2083,7 @@ public sealed class D3D11VideoPresenter : IDisposable
         _decoderOutputBufSize = 0;
         _decoderWidth = 0;
         _decoderHeight = 0;
+        _nv12Stride = 0;
     }
 
     private void EnsureLastRenderedTextureLocked(uint width, uint height)
@@ -1816,6 +2150,11 @@ public sealed class D3D11VideoPresenter : IDisposable
     {
         _outputView?.Dispose();
         _outputView = null;
+        _cachedInputView?.Dispose();
+        _cachedInputView = null;
+        _cachedInputViewTexture = nint.Zero;
+        _cachedInputViewSubresource = 0;
+        _vpStreamStateValid = false;
         _videoProcessor?.Dispose();
         _videoProcessor = null;
         _vpEnumerator?.Dispose();
@@ -2065,22 +2404,24 @@ public sealed class D3D11VideoPresenter : IDisposable
                         ViewDimension = VideoProcessorOutputViewDimension.Texture2D,
                     };
                     videoDevice.CreateVideoProcessorInputView(source, vpEnum, inDesc, out ID3D11VideoProcessorInputView inView);
-                    videoDevice.CreateVideoProcessorOutputView(destination, vpEnum, outDesc, out ID3D11VideoProcessorOutputView outView);
                     using (inView)
-                    using (outView)
                     {
-                        var srcRect = customSourceRect ?? new RawRect(0, 0, (int)sDesc.Width, (int)sDesc.Height);
-                        var dstRect = new RawRect(0, 0, (int)dDesc.Width, (int)dDesc.Height);
-                        videoContext.VideoProcessorSetStreamFrameFormat(vp, 0, VideoFrameFormat.Progressive);
-                        videoContext.VideoProcessorSetStreamColorSpace(vp, 0, new VideoProcessorColorSpace { Nominal_Range = 2u });
-                        videoContext.VideoProcessorSetOutputColorSpace(vp, new VideoProcessorColorSpace { Nominal_Range = 2u });
-                        videoContext.VideoProcessorSetStreamSourceRect(vp, 0, true, srcRect);
-                        videoContext.VideoProcessorSetStreamDestRect(vp, 0, true, dstRect);
-                        videoContext.VideoProcessorSetOutputTargetRect(vp, true, dstRect);
+                        videoDevice.CreateVideoProcessorOutputView(destination, vpEnum, outDesc, out ID3D11VideoProcessorOutputView outView);
+                        using (outView)
+                        {
+                            var srcRect = customSourceRect ?? new RawRect(0, 0, (int)sDesc.Width, (int)sDesc.Height);
+                            var dstRect = new RawRect(0, 0, (int)dDesc.Width, (int)dDesc.Height);
+                            videoContext.VideoProcessorSetStreamFrameFormat(vp, 0, VideoFrameFormat.Progressive);
+                            videoContext.VideoProcessorSetStreamColorSpace(vp, 0, new VideoProcessorColorSpace { Nominal_Range = 2u });
+                            videoContext.VideoProcessorSetOutputColorSpace(vp, new VideoProcessorColorSpace { Nominal_Range = 2u });
+                            videoContext.VideoProcessorSetStreamSourceRect(vp, 0, true, srcRect);
+                            videoContext.VideoProcessorSetStreamDestRect(vp, 0, true, dstRect);
+                            videoContext.VideoProcessorSetOutputTargetRect(vp, true, dstRect);
 
-                        var stream = new VideoProcessorStream { Enable = true, InputSurface = inView };
-                        videoContext.VideoProcessorBlt(vp, outView, 0, 1, new[] { stream });
-                        return true;
+                            var stream = new VideoProcessorStream { Enable = true, InputSurface = inView };
+                            videoContext.VideoProcessorBlt(vp, outView, 0, 1, new[] { stream });
+                            return true;
+                        }
                     }
                 }
             }
@@ -2383,18 +2724,36 @@ public sealed class D3D11VideoPresenter : IDisposable
             var rtDesc = new Texture2DDescription(
                 Format.B8G8R8A8_UNorm, ProbeW, ProbeH, 1, 1,
                 BindFlags.RenderTarget | BindFlags.ShaderResource, ResourceUsage.Default);
-            _lumaProbeRt = _device.CreateTexture2D(rtDesc);
             var stgDesc = new Texture2DDescription(
                 Format.B8G8R8A8_UNorm, ProbeW, ProbeH, 1, 1,
                 BindFlags.None, ResourceUsage.Staging, CpuAccessFlags.Read);
-            _lumaProbeStaging[0] = _device.CreateTexture2D(stgDesc);
-            _lumaProbeStaging[1] = _device.CreateTexture2D(stgDesc);
+            ID3D11Texture2D? rt = null;
+            ID3D11Texture2D? stg0 = null;
+            ID3D11Texture2D? stg1 = null;
+            try
+            {
+                rt = _device.CreateTexture2D(rtDesc);
+                stg0 = _device.CreateTexture2D(stgDesc);
+                stg1 = _device.CreateTexture2D(stgDesc);
+                _lumaProbeRt = rt;
+                _lumaProbeStaging[0] = stg0;
+                _lumaProbeStaging[1] = stg1;
+            }
+            catch
+            {
+                rt?.Dispose();
+                stg0?.Dispose();
+                stg1?.Dispose();
+                throw;
+            }
         }
 
         if (_lumaProbeVp is null || _lumaProbeEnum is null || _lumaProbeInW != inputW || _lumaProbeInH != inputH)
         {
             _lumaProbeVp?.Dispose();
+            _lumaProbeVp = null;
             _lumaProbeEnum?.Dispose();
+            _lumaProbeEnum = null;
             var content = new VideoProcessorContentDescription
             {
                 InputFrameFormat = VideoFrameFormat.Progressive,
@@ -2404,10 +2763,20 @@ public sealed class D3D11VideoPresenter : IDisposable
                 OutputHeight = ProbeH,
                 Usage = VideoUsage.OptimalSpeed,
             };
-            _videoDevice.CreateVideoProcessorEnumerator(content, out _lumaProbeEnum);
-            _videoDevice.CreateVideoProcessor(_lumaProbeEnum, 0, out _lumaProbeVp);
-            _lumaProbeInW = inputW;
-            _lumaProbeInH = inputH;
+            _videoDevice.CreateVideoProcessorEnumerator(content, out var vpEnum);
+            try
+            {
+                _videoDevice.CreateVideoProcessor(vpEnum, 0, out var vp);
+                _lumaProbeEnum = vpEnum;
+                _lumaProbeVp = vp;
+                _lumaProbeInW = inputW;
+                _lumaProbeInH = inputH;
+            }
+            catch
+            {
+                vpEnum.Dispose();
+                throw;
+            }
         }
     }
 
@@ -2429,18 +2798,20 @@ public sealed class D3D11VideoPresenter : IDisposable
                 ViewDimension = VideoProcessorOutputViewDimension.Texture2D,
             };
             _videoDevice.CreateVideoProcessorInputView(backBuffer, _lumaProbeEnum, inDesc, out var inView);
-            _videoDevice.CreateVideoProcessorOutputView(_lumaProbeRt, _lumaProbeEnum, outDesc, out var outView);
             using (inView)
-            using (outView)
             {
-                var dst = new RawRect(0, 0, (int)ProbeW, (int)ProbeH);
-                _videoContext.VideoProcessorSetStreamFrameFormat(_lumaProbeVp, 0, VideoFrameFormat.Progressive);
-                _videoContext.VideoProcessorSetStreamColorSpace(_lumaProbeVp, 0, new VideoProcessorColorSpace { Nominal_Range = 2u });
-                _videoContext.VideoProcessorSetOutputColorSpace(_lumaProbeVp, new VideoProcessorColorSpace { Nominal_Range = 2u });
-                _videoContext.VideoProcessorSetStreamSourceRect(_lumaProbeVp, 0, true, activeRect);
-                _videoContext.VideoProcessorSetStreamDestRect(_lumaProbeVp, 0, true, dst);
-                _videoContext.VideoProcessorSetOutputTargetRect(_lumaProbeVp, true, dst);
-                _videoContext.VideoProcessorBlt(_lumaProbeVp, outView, 0, 1, [new VideoProcessorStream { Enable = true, InputSurface = inView }]);
+                _videoDevice.CreateVideoProcessorOutputView(_lumaProbeRt, _lumaProbeEnum, outDesc, out var outView);
+                using (outView)
+                {
+                    var dst = new RawRect(0, 0, (int)ProbeW, (int)ProbeH);
+                    _videoContext.VideoProcessorSetStreamFrameFormat(_lumaProbeVp, 0, VideoFrameFormat.Progressive);
+                    _videoContext.VideoProcessorSetStreamColorSpace(_lumaProbeVp, 0, new VideoProcessorColorSpace { Nominal_Range = 2u });
+                    _videoContext.VideoProcessorSetOutputColorSpace(_lumaProbeVp, new VideoProcessorColorSpace { Nominal_Range = 2u });
+                    _videoContext.VideoProcessorSetStreamSourceRect(_lumaProbeVp, 0, true, activeRect);
+                    _videoContext.VideoProcessorSetStreamDestRect(_lumaProbeVp, 0, true, dst);
+                    _videoContext.VideoProcessorSetOutputTargetRect(_lumaProbeVp, true, dst);
+                    _videoContext.VideoProcessorBlt(_lumaProbeVp, outView, 0, 1, [new VideoProcessorStream { Enable = true, InputSurface = inView }]);
+                }
             }
             FinishQueueProbeStagingLocked(now);
         }
@@ -2475,19 +2846,21 @@ public sealed class D3D11VideoPresenter : IDisposable
                 ViewDimension = VideoProcessorOutputViewDimension.Texture2D,
             };
             _videoDevice.CreateVideoProcessorInputView(nv12Tex, _lumaProbeEnum, inDesc, out var inView);
-            _videoDevice.CreateVideoProcessorOutputView(_lumaProbeRt, _lumaProbeEnum, outDesc, out var outView);
             using (inView)
-            using (outView)
             {
-                var src = new RawRect(left, top, right, bottom);
-                var dst = new RawRect(0, 0, (int)ProbeW, (int)ProbeH);
-                _videoContext.VideoProcessorSetStreamFrameFormat(_lumaProbeVp, 0, VideoFrameFormat.Progressive);
-                _videoContext.VideoProcessorSetStreamColorSpace(_lumaProbeVp, 0, new VideoProcessorColorSpace { YCbCr_Matrix = 1u, Nominal_Range = 1u });
-                _videoContext.VideoProcessorSetOutputColorSpace(_lumaProbeVp, new VideoProcessorColorSpace { Nominal_Range = 2u });
-                _videoContext.VideoProcessorSetStreamSourceRect(_lumaProbeVp, 0, true, src);
-                _videoContext.VideoProcessorSetStreamDestRect(_lumaProbeVp, 0, true, dst);
-                _videoContext.VideoProcessorSetOutputTargetRect(_lumaProbeVp, true, dst);
-                _videoContext.VideoProcessorBlt(_lumaProbeVp, outView, 0, 1, [new VideoProcessorStream { Enable = true, InputSurface = inView }]);
+                _videoDevice.CreateVideoProcessorOutputView(_lumaProbeRt, _lumaProbeEnum, outDesc, out var outView);
+                using (outView)
+                {
+                    var src = new RawRect(left, top, right, bottom);
+                    var dst = new RawRect(0, 0, (int)ProbeW, (int)ProbeH);
+                    _videoContext.VideoProcessorSetStreamFrameFormat(_lumaProbeVp, 0, VideoFrameFormat.Progressive);
+                    _videoContext.VideoProcessorSetStreamColorSpace(_lumaProbeVp, 0, new VideoProcessorColorSpace { YCbCr_Matrix = 1u, Nominal_Range = 1u });
+                    _videoContext.VideoProcessorSetOutputColorSpace(_lumaProbeVp, new VideoProcessorColorSpace { Nominal_Range = 2u });
+                    _videoContext.VideoProcessorSetStreamSourceRect(_lumaProbeVp, 0, true, src);
+                    _videoContext.VideoProcessorSetStreamDestRect(_lumaProbeVp, 0, true, dst);
+                    _videoContext.VideoProcessorSetOutputTargetRect(_lumaProbeVp, true, dst);
+                    _videoContext.VideoProcessorBlt(_lumaProbeVp, outView, 0, 1, [new VideoProcessorStream { Enable = true, InputSurface = inView }]);
+                }
             }
             FinishQueueProbeStagingLocked(now);
         }
@@ -2632,19 +3005,21 @@ public sealed class D3D11VideoPresenter : IDisposable
                 };
                 var outDesc = new VideoProcessorOutputViewDescription { ViewDimension = VideoProcessorOutputViewDimension.Texture2D };
                 _videoDevice.CreateVideoProcessorInputView(nv12Tex, vpEnum, inDesc, out var inView);
-                _videoDevice.CreateVideoProcessorOutputView(dstTex, vpEnum, outDesc, out var outView);
                 using (inView)
-                using (outView)
                 {
-                    var dstRect = new RawRect(0, 0, outW, outH);
-                    _videoContext.VideoProcessorSetStreamFrameFormat(vp, 0, VideoFrameFormat.Progressive);
-                    _videoContext.VideoProcessorSetStreamColorSpace(vp, 0, new VideoProcessorColorSpace { YCbCr_Matrix = 1u, Nominal_Range = 1u });
-                    _videoContext.VideoProcessorSetOutputColorSpace(vp, new VideoProcessorColorSpace { Nominal_Range = 2u });
-                    _videoContext.VideoProcessorSetStreamSourceRect(vp, 0, true, srcRect);
-                    _videoContext.VideoProcessorSetStreamDestRect(vp, 0, true, dstRect);
-                    _videoContext.VideoProcessorSetOutputTargetRect(vp, true, dstRect);
-                    _videoContext.VideoProcessorBlt(vp, outView, 0, 1, [new VideoProcessorStream { Enable = true, InputSurface = inView }]);
-                    return true;
+                    _videoDevice.CreateVideoProcessorOutputView(dstTex, vpEnum, outDesc, out var outView);
+                    using (outView)
+                    {
+                        var dstRect = new RawRect(0, 0, outW, outH);
+                        _videoContext.VideoProcessorSetStreamFrameFormat(vp, 0, VideoFrameFormat.Progressive);
+                        _videoContext.VideoProcessorSetStreamColorSpace(vp, 0, new VideoProcessorColorSpace { YCbCr_Matrix = 1u, Nominal_Range = 1u });
+                        _videoContext.VideoProcessorSetOutputColorSpace(vp, new VideoProcessorColorSpace { Nominal_Range = 2u });
+                        _videoContext.VideoProcessorSetStreamSourceRect(vp, 0, true, srcRect);
+                        _videoContext.VideoProcessorSetStreamDestRect(vp, 0, true, dstRect);
+                        _videoContext.VideoProcessorSetOutputTargetRect(vp, true, dstRect);
+                        _videoContext.VideoProcessorBlt(vp, outView, 0, 1, [new VideoProcessorStream { Enable = true, InputSurface = inView }]);
+                        return true;
+                    }
                 }
             }
         }
@@ -2752,6 +3127,11 @@ public sealed class D3D11VideoPresenter : IDisposable
                 return;
             }
 
+            if (_panelIUnknown != nint.Zero)
+            {
+                try { Marshal.Release(_panelIUnknown); } catch { }
+                _panelIUnknown = nint.Zero;
+            }
             _disposed = true;
             ReleaseDecoderLocked();
             ReleaseVideoProcessorLocked();

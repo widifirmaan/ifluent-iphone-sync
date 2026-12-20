@@ -139,11 +139,16 @@ public class DisplayHidAndMediaTests
         var aus3 = depkt.PushPacket(rIdrStart);
         Assert.Single(aus3);
         Assert.True(aus3[0].IsKeyframe);
-        // Verify VPS + SPS + PPS were prepended before reassembled IDR NAL (0x26 0x01 0x11 0x22 0x33 0x44)
+        // Verify VPS + SPS + PPS were prepended in order before the reassembled IDR payload.
         byte[] idrBytes = aus3[0].AnnexBData;
-        Assert.True(idrBytes.Length > vpsNal.Length + spsNal.Length + ppsNal.Length + 16);
-        byte expectedIdrHdr0 = (byte)(19 << 1);
-        Assert.Contains(expectedIdrHdr0, idrBytes);
+        byte[] expectedPrefix =
+        [
+            0, 0, 0, 1, .. vpsNal,
+            0, 0, 0, 1, .. spsNal,
+            0, 0, 0, 1, .. ppsNal,
+            0, 0, 0, 1, (byte)(19 << 1), 0x01, 0x11, 0x22, 0x33, 0x44
+        ];
+        Assert.Equal(expectedPrefix, idrBytes);
     }
 
     [Fact]

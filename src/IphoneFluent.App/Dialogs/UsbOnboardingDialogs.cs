@@ -130,13 +130,15 @@ public static class UsbOnboardingDialogs
             DefaultButton = ContentDialogButton.Primary
         };
 
-        await ShowDialogWithCancelAsync(dialog, ct);
+        ContentDialogResult result = await ShowDialogWithCancelAsync(dialog, ct);
         string? selectedIp = peerCombo?.SelectedItem is TailscalePeerInfo selectedPeer
             ? selectedPeer.Ipv4
             : ipBox?.Text?.Trim();
 
         return new TailscaleSetupResult(
-            Saved: true,
+            // Closing the dialog without pressing Continue must not report the settings as saved,
+            // otherwise the caller persists Tailscale config the user never confirmed.
+            Saved: result == ContentDialogResult.Primary,
             Enabled: enableToggle.IsOn,
             PreferOverLan: enableToggle.IsOn && preferToggle.IsOn,
             SelectedIp: string.IsNullOrWhiteSpace(selectedIp) ? null : selectedIp);

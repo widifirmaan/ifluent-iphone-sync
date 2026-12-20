@@ -31,7 +31,7 @@ public sealed class RsdHandshake
 
     public static async Task<RsdHandshake> PerformAsync(Stream rsdStream, CancellationToken ct = default)
     {
-        var xpc = new RemoteXpcClient(rsdStream);
+        await using var xpc = new RemoteXpcClient(rsdStream);
         await xpc.DoHandshakeAsync(ct).ConfigureAwait(false);
         await xpc.SendDeviceHandshakeAsync(ct).ConfigureAwait(false);
         var reply = await xpc.ReceiveRootAsync(ct).ConfigureAwait(false);

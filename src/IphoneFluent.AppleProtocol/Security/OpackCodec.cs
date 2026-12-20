@@ -124,6 +124,9 @@ public static class OpackCodec
                 WriteSizedPrefix(ms, data.Length, 0x70, 0x91);
                 ms.Write(data);
                 break;
+
+            default:
+                throw new NotSupportedException($"OPACK encoding is not supported for plist kind {node.Kind}.");
         }
     }
 

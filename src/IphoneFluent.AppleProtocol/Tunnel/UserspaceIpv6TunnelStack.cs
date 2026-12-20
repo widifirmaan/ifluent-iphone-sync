@@ -34,8 +34,8 @@ public sealed class TunnelUdpSocket : IDisposable
     public ValueTask<TunnelUdpDatagram> ReceiveAsync(CancellationToken ct = default) =>
         _inbound.Reader.ReadAsync(ct);
 
-    internal void Enqueue(ushort remotePort, byte[] payload) =>
-        _inbound.Writer.TryWrite(new TunnelUdpDatagram(remotePort, payload));
+    internal void Enqueue(ushort remotePort, ReadOnlyMemory<byte> payload) =>
+        _inbound.Writer.TryWrite(new TunnelUdpDatagram(remotePort, payload.ToArray()));
 
     internal void Fail(Exception ex) => _inbound.Writer.TryComplete(ex);
 
@@ -233,7 +233,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                 {
                     if (_udpSockets.TryGetValue(udp.DestinationPort, out var sock))
                     {
-                        sock.Enqueue(udp.SourcePort, udp.Payload.ToArray());
+                        sock.Enqueue(udp.SourcePort, udp.Payload);
                     }
                 }
             }
@@ -329,6 +329,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
         private readonly List<SentSegment> _unacked = new();
         private readonly Dictionary<uint, byte[]> _outOfOrder = new();
         private readonly CancellationTokenSource _rtoCts = new();
+        private Task? _retransmitTask;
 
         private TaskCompletionSource<uint> _ackProgressTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private uint _sndUna;
@@ -353,11 +354,11 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
             uint isn = BitConverter.ToUInt32(RandomNumberGenerator.GetBytes(4));
             _sndUna = isn;
             _sndNxt = isn;
-            _ = Task.Run(() => RetransmitLoopAsync(_rtoCts.Token));
         }
 
         internal async Task ConnectAsync(CancellationToken ct)
         {
+            _ = _retransmitTask ??= Task.Run(() => RetransmitLoopAsync(_rtoCts.Token));
             uint synSeq = _sndNxt;
             _sndNxt++;
 
@@ -366,28 +367,35 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
             using var reg = timeoutCts.Token.Register(() => _synAckTcs.TrySetCanceled(timeoutCts.Token));
 
             int rto = InitialRtoMs;
-            while (true)
+            try
             {
-                if (_synAckTcs.Task.IsCompleted)
+                while (true)
                 {
-                    await _synAckTcs.Task.ConfigureAwait(false);
-                    return;
-                }
+                    if (_synAckTcs.Task.IsCompleted)
+                    {
+                        await _synAckTcs.Task.ConfigureAwait(false);
+                        return;
+                    }
 
-                await _stack.SendTcpSegmentAsync(
-                    _localPort, _remotePort,
-                    synSeq, 0,
-                    TcpHeaderFlags.Syn, AdvertisedWindow,
-                    ReadOnlyMemory<byte>.Empty, _mss, timeoutCts.Token).ConfigureAwait(false);
+                    await _stack.SendTcpSegmentAsync(
+                        _localPort, _remotePort,
+                        synSeq, 0,
+                        TcpHeaderFlags.Syn, AdvertisedWindow,
+                        ReadOnlyMemory<byte>.Empty, _mss, timeoutCts.Token).ConfigureAwait(false);
 
-                Task delay = Task.Delay(rto, timeoutCts.Token);
-                Task completed = await Task.WhenAny(_synAckTcs.Task, delay).ConfigureAwait(false);
-                if (completed == _synAckTcs.Task)
-                {
-                    await _synAckTcs.Task.ConfigureAwait(false);
-                    return;
+                    Task delay = Task.Delay(rto, timeoutCts.Token);
+                    Task completed = await Task.WhenAny(_synAckTcs.Task, delay).ConfigureAwait(false);
+                    if (completed == _synAckTcs.Task)
+                    {
+                        await _synAckTcs.Task.ConfigureAwait(false);
+                        return;
+                    }
+                    rto = Math.Min(rto * 2, MaxRtoMs);
                 }
-                rto = Math.Min(rto * 2, MaxRtoMs);
+            }
+            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                throw new TimeoutException($"TCP connect to tunnel port {_remotePort} timed out.");
             }
         }
 
@@ -411,18 +419,21 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
 
                 if ((tcp.Flags & TcpHeaderFlags.Ack) != 0)
                 {
-                    if (SeqAfter(tcp.AckNumber, _sndUna) && !SeqAfter(tcp.AckNumber, _sndNxt))
+                    bool ackAdvanced = SeqAfter(tcp.AckNumber, _sndUna) && !SeqAfter(tcp.AckNumber, _sndNxt);
+                    bool windowChanged = _remoteWindow != tcp.Window;
+                    _remoteWindow = tcp.Window;
+                    if (ackAdvanced)
                     {
                         _sndUna = tcp.AckNumber;
-                        _remoteWindow = Math.Max(tcp.Window, (ushort)1024);
                         RemoveAckedLocked(_sndUna);
+                    }
+
+                    if (ackAdvanced || windowChanged)
+                    {
+                        // A window update can unblock a writer without advancing the ACK number.
                         var prev = _ackProgressTcs;
                         _ackProgressTcs = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
                         prev.TrySetResult(_sndUna);
-                    }
-                    else
-                    {
-                        _remoteWindow = Math.Max(tcp.Window, (ushort)1024);
                     }
                 }
 
@@ -581,36 +592,45 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                     await Task.Delay(50, ct).ConfigureAwait(false);
                     due.Clear();
                     Exception? timeoutEx = null;
+                    bool stopped = false;
                     lock (_stateLock)
                     {
                         if (_fault is not null)
                         {
                             _unacked.Clear();
-                            continue;
+                            stopped = true;
                         }
-                        if (!_connected || _unacked.Count == 0)
+                        else if (!_connected || _unacked.Count == 0)
                         {
                             continue;
                         }
 
-                        long now = Environment.TickCount64;
-                        for (int i = _unacked.Count - 1; i >= 0; i--)
+                        if (!stopped)
                         {
-                            var seg = _unacked[i];
-                            if (now < seg.NextRetryMs)
+                            long now = Environment.TickCount64;
+                            for (int i = _unacked.Count - 1; i >= 0; i--)
                             {
-                                continue;
+                                var seg = _unacked[i];
+                                if (now < seg.NextRetryMs)
+                                {
+                                    continue;
+                                }
+                                seg.Retransmits++;
+                                if (seg.Retransmits > MaxRetransmits)
+                                {
+                                    timeoutEx = new TimeoutException($"TCP segment on port {_remotePort} was not acknowledged after retries.");
+                                    break;
+                                }
+                                seg.RtoMs = Math.Min(seg.RtoMs * 2, MaxRtoMs);
+                                seg.NextRetryMs = now + seg.RtoMs;
+                                due.Add((seg.Seq, _rcvNxt, seg.Flags, seg.Data));
                             }
-                            seg.Retransmits++;
-                            if (seg.Retransmits > MaxRetransmits)
-                            {
-                                timeoutEx = new TimeoutException($"TCP segment on port {_remotePort} was not acknowledged after retries.");
-                                break;
-                            }
-                            seg.RtoMs = Math.Min(seg.RtoMs * 2, MaxRtoMs);
-                            seg.NextRetryMs = now + seg.RtoMs;
-                            due.Add((seg.Seq, _rcvNxt, seg.Flags, seg.Data));
                         }
+                    }
+
+                    if (stopped)
+                    {
+                        return;
                     }
 
                     if (timeoutEx is not null)
@@ -646,6 +666,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                 _ackProgressTcs.TrySetException(ex);
             }
             _rxChunks.Writer.TryComplete(ex);
+            try { _rtoCts.Cancel(); } catch (ObjectDisposedException) { }
         }
 
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
@@ -665,7 +686,7 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
                     {
                         if (_fault is not null) throw _fault;
                         uint inFlight = _sndNxt - _sndUna;
-                        uint windowBudget = Math.Max((uint)_remoteWindow, (uint)_mss);
+                        uint windowBudget = _remoteWindow;
                         if (inFlight >= windowBudget)
                         {
                             waitAckTask = _ackProgressTcs.Task;
@@ -692,7 +713,15 @@ public sealed class UserspaceIpv6TunnelStack : IAsyncDisposable, IDisposable
 
                     if (waitAckTask is not null)
                     {
-                        await waitAckTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        // Bound the window wait: a peer that never ACKs must not hang writers forever.
+                        try
+                        {
+                            await waitAckTask.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (TimeoutException)
+                        {
+                            throw new IOException("TCP send window stalled: peer did not acknowledge data in time.");
+                        }
                         continue;
                     }
 

@@ -74,6 +74,8 @@ public sealed unsafe class ZlaacEldDecoder : IDisposable
                 $"Unable to locate/load zlaac.dll (searched {AppContext.BaseDirectory}).");
         }
 
+        nint ctx = nint.Zero;
+        ZlAacCloseDelegate? closeOnFailure = null;
         try
         {
             var openPtr = NativeLibrary.GetExport(hMod, "zl_aac_open");
@@ -84,6 +86,7 @@ public sealed unsafe class ZlaacEldDecoder : IDisposable
             var openFn = Marshal.GetDelegateForFunctionPointer<ZlAacOpenDelegate>(openPtr);
             var decodeFn = Marshal.GetDelegateForFunctionPointer<ZlAacDecodeDelegate>(decodePtr);
             var closeFn = Marshal.GetDelegateForFunctionPointer<ZlAacCloseDelegate>(closePtr);
+            closeOnFailure = closeFn;
             var verFn = Marshal.GetDelegateForFunctionPointer<ZlAacVersionDelegate>(verPtr);
 
             byte[] asc = customAsc is { Length: > 0 }
@@ -94,22 +97,27 @@ public sealed unsafe class ZlaacEldDecoder : IDisposable
                 asc[2] |= 0x10; // ensure 480-sample frameLengthFlag bit
             }
 
-            nint ctx;
+            nint opened;
             fixed (byte* pAsc = asc)
             {
-                ctx = openFn(pAsc, asc.Length, sampleRate, channels, sampleRate);
+                opened = openFn(pAsc, asc.Length, sampleRate, channels, sampleRate);
             }
 
-            if (ctx == nint.Zero)
+            if (opened == nint.Zero)
             {
                 throw new InvalidOperationException("zl_aac_open returned null handle for AAC-ELD cookie.");
             }
+            ctx = opened;
 
             uint codecVer = verFn();
-            return new ZlaacEldDecoder(hMod, ctx, decodeFn, closeFn, codecVer, resolvedPath, sampleRate, channels);
+            return new ZlaacEldDecoder(hMod, opened, decodeFn, closeFn, codecVer, resolvedPath, sampleRate, channels);
         }
         catch
         {
+            if (ctx != nint.Zero && closeOnFailure is not null)
+            {
+                try { closeOnFailure(ctx); } catch { }
+            }
             NativeLibrary.Free(hMod);
             throw;
         }
@@ -198,15 +206,15 @@ public sealed unsafe class ZlaacEldDecoder : IDisposable
 }
 
 /// <summary>
-/// Bounded 16-bit RTP sequence reorder queue (depth = 3 packets, 35 ms gap timeout)
+/// Bounded 16-bit RTP sequence reorder queue (depth = 3 packets, 20 ms gap timeout)
 /// for jitter-resistant CoreDevice wireless/Tailscale audio.
 /// </summary>
 public sealed class RtpAudioReorderBuffer
 {
     public const int DefaultMaxDepth = 3;
-    public const int DefaultGapTimeoutMs = 35;
+    public const int DefaultGapTimeoutMs = 20;
 
-    private readonly SortedList<int, byte[]> _pending = new();
+    private readonly Dictionary<ushort, byte[]> _pending = new();
     private readonly int _maxDepth;
     private readonly long _gapTimeoutTicks;
     private bool _initialized;
@@ -274,12 +282,7 @@ public sealed class RtpAudioReorderBuffer
             return;
         }
 
-        if (!_pending.ContainsKey(delta))
-        {
-            // Key by signed sequence distance relative to current _nextSeq normalized to absolute wrapped seq
-            int absKey = ComputeMonotonicKey(seq);
-            _pending[absKey] = payload;
-        }
+        _pending.TryAdd(seq, payload);
 
         long now = Stopwatch.GetTimestamp();
         if (_pending.Count >= _maxDepth || now - _lastGapTick >= _gapTimeoutTicks)
@@ -297,46 +300,13 @@ public sealed class RtpAudioReorderBuffer
         _lastGapTick = 0;
     }
 
-    private int ComputeMonotonicKey(ushort seq)
-    {
-        int signedDelta = unchecked((short)(seq - _nextSeq));
-        return signedDelta;
-    }
-
-    private void ReindexPendingAfterAdvance(int steps)
-    {
-        if (_pending.Count == 0 || steps == 0)
-        {
-            return;
-        }
-
-        var shifted = new List<(int Key, byte[] Value)>(_pending.Count);
-        foreach (var kv in _pending)
-        {
-            int newKey = kv.Key - steps;
-            if (newKey >= 0)
-            {
-                shifted.Add((newKey, kv.Value));
-            }
-        }
-        _pending.Clear();
-        foreach (var item in shifted)
-        {
-            _pending[item.Key] = item.Value;
-        }
-    }
-
     private void DrainContiguous(List<byte[]> readyPayloads)
     {
-        int consumed = 1;
-        while (_pending.Count > 0 && _pending.Keys[0] == consumed)
+        while (_pending.Remove(_nextSeq, out var buffered))
         {
-            readyPayloads.Add(_pending.Values[0]);
-            _pending.RemoveAt(0);
+            readyPayloads.Add(buffered);
             _nextSeq = unchecked((ushort)(_nextSeq + 1));
-            consumed++;
         }
-        ReindexPendingAfterAdvance(consumed);
     }
 
     private void FlushThroughOldestGap(List<byte[]> readyPayloads)
@@ -346,26 +316,23 @@ public sealed class RtpAudioReorderBuffer
             return;
         }
 
-        int firstDelta = _pending.Keys[0];
-        if (firstDelta > 0)
+        int firstDelta = int.MaxValue;
+        foreach (ushort pendingSeq in _pending.Keys)
         {
-            DroppedPackets += firstDelta;
-            _nextSeq = unchecked((ushort)(_nextSeq + firstDelta));
-            ReindexPendingAfterAdvance(firstDelta);
+            int delta = unchecked((short)(pendingSeq - _nextSeq));
+            if (delta > 0 && delta < firstDelta)
+            {
+                firstDelta = delta;
+            }
+        }
+        if (firstDelta == int.MaxValue)
+        {
+            return;
         }
 
-        int step = 0;
-        while (_pending.Count > 0 && _pending.Keys[0] == step)
-        {
-            readyPayloads.Add(_pending.Values[0]);
-            _pending.RemoveAt(0);
-            _nextSeq = unchecked((ushort)(_nextSeq + 1));
-            step++;
-        }
-        if (step > 0)
-        {
-            ReindexPendingAfterAdvance(step);
-        }
+        DroppedPackets += firstDelta;
+        _nextSeq = unchecked((ushort)(_nextSeq + firstDelta));
+        DrainContiguous(readyPayloads);
     }
 }
 
@@ -485,13 +452,27 @@ public sealed unsafe class WinMmAudioPlayer : IDisposable
         }
 
         var slots = new Slot[SlotCount];
-        for (int i = 0; i < SlotCount; i++)
+        try
         {
-            var slot = new Slot();
-            slot.PinnedBuffer = GCHandle.Alloc(slot.Buffer, GCHandleType.Pinned);
-            slot.Header = (WaveHdr*)NativeMemory.AllocZeroed((nuint)sizeof(WaveHdr));
-            slot.Header->lpData = slot.PinnedBuffer.AddrOfPinnedObject();
-            slots[i] = slot;
+            for (int i = 0; i < SlotCount; i++)
+            {
+                var slot = new Slot();
+                slot.PinnedBuffer = GCHandle.Alloc(slot.Buffer, GCHandleType.Pinned);
+                slots[i] = slot;
+                slot.Header = (WaveHdr*)NativeMemory.AllocZeroed((nuint)sizeof(WaveHdr));
+                slot.Header->lpData = slot.PinnedBuffer.AddrOfPinnedObject();
+            }
+        }
+        catch
+        {
+            foreach (var slot in slots)
+            {
+                if (slot is null) continue;
+                if (slot.PinnedBuffer.IsAllocated) slot.PinnedBuffer.Free();
+                if (slot.Header is not null) NativeMemory.Free(slot.Header);
+            }
+            try { waveOutClose(hWaveOut); } catch { }
+            return null;
         }
 
         return new WinMmAudioPlayer(hWaveOut, slots, sampleRate, channels);
@@ -599,6 +580,7 @@ public sealed unsafe class WinMmAudioPlayer : IDisposable
             }
 
             _disposed = true;
+            bool closeOk = true;
             if (_hWaveOut != nint.Zero)
             {
                 try { waveOutReset(_hWaveOut); } catch { }
@@ -611,20 +593,30 @@ public sealed unsafe class WinMmAudioPlayer : IDisposable
                     }
                     slot.InUse = false;
                 }
-                try { waveOutClose(_hWaveOut); } catch { }
-                _hWaveOut = nint.Zero;
+                uint closeRc = 1;
+                try { closeRc = waveOutClose(_hWaveOut); } catch { }
+                // If waveOut refuses to close while buffers are still queued, freeing the pinned
+                // headers would let the driver write into freed memory. Leak instead of corrupting.
+                closeOk = closeRc == 0;
+                if (closeOk)
+                {
+                    _hWaveOut = nint.Zero;
+                }
             }
 
-            foreach (var slot in _slots)
+            if (closeOk)
             {
-                if (slot.PinnedBuffer.IsAllocated)
+                foreach (var slot in _slots)
                 {
-                    slot.PinnedBuffer.Free();
-                }
-                if (slot.Header is not null)
-                {
-                    NativeMemory.Free(slot.Header);
-                    slot.Header = null;
+                    if (slot.PinnedBuffer.IsAllocated)
+                    {
+                        slot.PinnedBuffer.Free();
+                    }
+                    if (slot.Header is not null)
+                    {
+                        NativeMemory.Free(slot.Header);
+                        slot.Header = null;
+                    }
                 }
             }
         }
@@ -729,7 +721,6 @@ public sealed class AudioOutputPresenter : IDisposable
         }
 
         Interlocked.Increment(ref _packetsReceived);
-
         lock (_sync)
         {
             if (_disposed || _decoder is null || _player is null)
@@ -758,6 +749,8 @@ public sealed class AudioOutputPresenter : IDisposable
 
                 Interlocked.Increment(ref _packetsDecoded);
 
+                Span<short> decoded = _decodeScratch.AsSpan(0, samples);
+
                 if (_muted || _volumePercent <= 0)
                 {
                     _batchCount = 0;
@@ -765,7 +758,6 @@ public sealed class AudioOutputPresenter : IDisposable
                 }
 
                 int vol = _volumePercent;
-                Span<short> decoded = _decodeScratch.AsSpan(0, samples);
                 if (vol < 100)
                 {
                     ApplyLinearGain(decoded, vol);

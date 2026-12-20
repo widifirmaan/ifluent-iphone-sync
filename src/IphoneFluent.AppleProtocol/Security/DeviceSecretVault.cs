@@ -79,27 +79,31 @@ public sealed class DeviceSecretVault
 
     public IReadOnlyList<StoredDeviceRecord> ListDevices()
     {
+        string[] files;
         lock (_sync)
         {
-            var result = new List<StoredDeviceRecord>();
-            if (!Directory.Exists(_devicesDirectory)) return result;
-            foreach (string file in Directory.EnumerateFiles(_devicesDirectory, "*.vault.json"))
+            if (!Directory.Exists(_devicesDirectory)) return Array.Empty<StoredDeviceRecord>();
+            files = Directory.GetFiles(_devicesDirectory, "*.vault.json");
+        }
+
+        // Parse outside the lock so a UI-thread LoadDevice never waits behind a full directory scan.
+        var result = new List<StoredDeviceRecord>(files.Length);
+        foreach (string file in files)
+        {
+            try
             {
-                try
+                var raw = JsonSerializer.Deserialize<PersistedDeviceDto>(File.ReadAllText(file, Encoding.UTF8));
+                if (raw is not null)
                 {
-                    var raw = JsonSerializer.Deserialize<PersistedDeviceDto>(File.ReadAllText(file, Encoding.UTF8));
-                    if (raw is not null)
-                    {
-                        result.Add(FromDto(raw));
-                    }
-                }
-                catch
-                {
-                    // Skip corrupted entries rather than failing enumeration of remaining devices.
+                    result.Add(FromDto(raw));
                 }
             }
-            return result.OrderByDescending(d => d.UpdatedAtUtc).ToList();
+            catch
+            {
+                // Skip corrupted entries rather than failing enumeration of remaining devices.
+            }
         }
+        return result.OrderByDescending(d => d.UpdatedAtUtc).ToList();
     }
 
     public void SaveDevice(StoredDeviceRecord record)
@@ -264,24 +268,52 @@ public sealed class DeviceSecretVault
         NoPin = dto.NoPin,
         Pin = string.IsNullOrEmpty(dto.ProtectedPinBase64)
             ? null
-            : UnprotectString(dto.ProtectedPinBase64),
-        RemotePairingIdentity = dto.RemotePairing is null
+            : TryUnprotectString(dto.ProtectedPinBase64),
+        RemotePairingIdentity = dto.RemotePairing is null || !TryFromRpDto(dto.RemotePairing, out var rp)
             ? null
-            : new RemotePairingIdentity(
-                dto.RemotePairing.Identifier,
-                Convert.FromBase64String(dto.RemotePairing.PublicKeyBase64),
-                UnprotectBytes(dto.RemotePairing.ProtectedPrivateKeyBase64),
-                !string.IsNullOrEmpty(dto.RemotePairing.ProtectedAltIrkBase64)
-                    ? UnprotectBytes(dto.RemotePairing.ProtectedAltIrkBase64)
-                    : (string.IsNullOrEmpty(dto.RemotePairing.AltIrkBase64)
-                        ? null
-                        : Convert.FromBase64String(dto.RemotePairing.AltIrkBase64)),
-                dto.RemotePairing.AccountId),
+            : rp,
         LockdownPairRecordXml = string.IsNullOrEmpty(dto.ProtectedLockdownRecordBase64)
             ? null
-            : UnprotectBytes(dto.ProtectedLockdownRecordBase64),
+            : TryUnprotectBytes(dto.ProtectedLockdownRecordBase64),
         UpdatedAtUtc = dto.UpdatedAtUtc
     };
+
+    private static bool TryFromRpDto(PersistedRpDto dto, out RemotePairingIdentity identity)
+    {
+        identity = null!;
+        try
+        {
+            identity = new RemotePairingIdentity(
+                dto.Identifier,
+                Convert.FromBase64String(dto.PublicKeyBase64),
+                UnprotectBytes(dto.ProtectedPrivateKeyBase64),
+                !string.IsNullOrEmpty(dto.ProtectedAltIrkBase64)
+                    ? UnprotectBytes(dto.ProtectedAltIrkBase64)
+                    : (string.IsNullOrEmpty(dto.AltIrkBase64)
+                        ? null
+                        : Convert.FromBase64String(dto.AltIrkBase64)),
+                dto.AccountId);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // A single bad secret (DPAPI under another profile, corrupted PIN) must not quarantine the
+    // whole device file and wipe the pairing identity; degrade just that field to null.
+    private static string? TryUnprotectString(string protectedBase64)
+    {
+        try { return UnprotectString(protectedBase64); }
+        catch { return null; }
+    }
+
+    private static byte[]? TryUnprotectBytes(string protectedBase64)
+    {
+        try { return UnprotectBytes(protectedBase64); }
+        catch { return null; }
+    }
 
     private static string ProtectString(string plain) =>
         ProtectBytes(Encoding.UTF8.GetBytes(plain));

@@ -303,7 +303,8 @@ public sealed class XpcObject
 
             case XpcKind.Date:
                 ulong nanos = BinaryPrimitives.ReadUInt64LittleEndian(ReadSlice(buf, ref offset, 8));
-                long ticks = checked((long)(nanos / 100UL));
+                // XPC dates are ns since 1970; clamp hostile/out-of-range values instead of faulting the stream.
+                long ticks = (long)Math.Min(nanos / 100UL, (ulong)(DateTimeOffset.MaxValue.Ticks - DateTimeOffset.UnixEpoch.Ticks - 1));
                 return Date(DateTimeOffset.UnixEpoch.AddTicks(ticks));
 
             case XpcKind.String:
@@ -352,7 +353,9 @@ public sealed class XpcObject
                     {
                         throw new FormatException("Unexpected EOF in XPCObject.");
                     }
-                    int nulIdx = buf[offset..].IndexOf((byte)0);
+                    // Cap key scan so a hostile peer cannot force O(n^2) scanning on a huge body.
+                    int maxKeyScan = Math.Min(buf.Length - offset, 4096);
+                    int nulIdx = buf.Slice(offset, maxKeyScan).IndexOf((byte)0);
                     if (nulIdx < 0)
                     {
                         throw new FormatException("Unterminated C-string dictionary key in XPCObject.");

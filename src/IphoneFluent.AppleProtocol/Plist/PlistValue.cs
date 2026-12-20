@@ -128,11 +128,23 @@ public sealed class PlistValue : IEquatable<PlistValue>
         PlistKind.String => HashCode.Combine(Kind, StringValue),
         PlistKind.Integer => HashCode.Combine(Kind, IntValue),
         PlistKind.UInteger => HashCode.Combine(Kind, UIntValue),
-        PlistKind.Real => HashCode.Combine(Kind, RealValue),
+        PlistKind.Real => HashCode.Combine(Kind, BitConverter.DoubleToInt64Bits(RealValue)),
         PlistKind.Boolean => HashCode.Combine(Kind, BoolValue),
         PlistKind.Date => HashCode.Combine(Kind, DateValue),
+        PlistKind.Data => HashData(Kind, DataValue),
         _ => (int)Kind
     };
+
+    private static int HashData(PlistKind kind, byte[]? data)
+    {
+        var hash = new HashCode();
+        hash.Add(kind);
+        if (data is not null)
+        {
+            hash.AddBytes(data);
+        }
+        return hash.ToHashCode();
+    }
 
     private static bool DictEquals(Dictionary<string, PlistValue> a, Dictionary<string, PlistValue> b)
     {

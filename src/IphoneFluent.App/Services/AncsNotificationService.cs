@@ -148,8 +148,8 @@ public sealed class AncsNotificationService : IAsyncDisposable
     private long _lastBlePairFailTickMs;
     private string _statusText = "Checking Bluetooth ANCS...";
     private volatile bool _autoConnectPaused;
-    private bool _isConnected;
-    private bool _disposed;
+    private volatile bool _isConnected;
+    private volatile bool _disposed;
 
     public AncsNotificationService(DispatcherQueue uiDispatcher, string? baseDirectory = null)
     {
@@ -160,9 +160,14 @@ public sealed class AncsNotificationService : IAsyncDisposable
         Directory.CreateDirectory(root);
         _historyFilePath = Path.Combine(root, "notifications_history.json");
         LoadPersistedHistory();
-        Items.CollectionChanged += (_, _) => RefreshDayFilter();
+        Items.CollectionChanged += (_, _) =>
+        {
+            if (!_suppressDayRefresh) RefreshDayFilter();
+        };
         RefreshDayFilter();
     }
+
+    private bool _suppressDayRefresh;
 
     public ObservableCollection<NotificationHistoryItem> Items { get; } = new();
 
@@ -314,11 +319,13 @@ public sealed class AncsNotificationService : IAsyncDisposable
 
     public Task StartAsync()
     {
+        if (_disposed || _watcher is not null || _bleDeviceWatcher is not null || _serviceCts is not null)
+        {
+            return Task.CompletedTask;
+        }
         EnsureIconsForAll();
         try
         {
-            _serviceCts?.Cancel();
-            _serviceCts?.Dispose();
             _serviceCts = new CancellationTokenSource();
 
             string selector = GattDeviceService.GetDeviceSelectorFromUuid(AncsGuids.Service);
@@ -344,16 +351,39 @@ public sealed class AncsNotificationService : IAsyncDisposable
                     SignalAutoReconnect();
                 }
             };
-            _watcher.Removed += (_, args) =>
+            _watcher.Removed += (watcherSender, args) =>
             {
                 if (string.Equals(_connectedServiceId, args.Id, StringComparison.OrdinalIgnoreCase))
                 {
-                    CleanupGatt();
-                    SetStatus(false, "iPhone Bluetooth ANCS disconnected. Auto-reconnecting...");
-                    if (!_autoConnectPaused)
+                    // CleanupGatt touches GATT state shared with Attach/Disconnect; run it under
+                    // _attachLock instead of mutating and disposing from the watcher thread.
+                    _ = Task.Run(async () =>
                     {
-                        SignalAutoReconnect();
-                    }
+                        try
+                        {
+                            await _attachLock.WaitAsync().ConfigureAwait(false);
+                            try
+                            {
+                                if (!string.Equals(_connectedServiceId, args.Id, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return;
+                                }
+                                CleanupGatt();
+                                SetStatus(false, "iPhone Bluetooth ANCS disconnected. Auto-reconnecting...");
+                            }
+                            finally
+                            {
+                                _attachLock.Release();
+                            }
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                        if (!_autoConnectPaused && !_disposed)
+                        {
+                            SignalAutoReconnect();
+                        }
+                    });
                 }
             };
             _watcher.Start();
@@ -404,6 +434,18 @@ public sealed class AncsNotificationService : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            if (_watcher is not null)
+            {
+                try { _watcher.Stop(); } catch { }
+                _watcher = null;
+            }
+            if (_bleDeviceWatcher is not null)
+            {
+                try { _bleDeviceWatcher.Stop(); } catch { }
+                _bleDeviceWatcher = null;
+            }
+            _serviceCts?.Dispose();
+            _serviceCts = null;
             SetStatus(false, $"Bluetooth ANCS unavailable: {ex.Message}");
             LogMessage?.Invoke($"[ANCS] Watcher startup error: {ex.Message}");
         }
@@ -432,6 +474,27 @@ public sealed class AncsNotificationService : IAsyncDisposable
         }
     }
 
+    // One Bluetooth repair per target per cooldown. Without the cooldown a single failed
+    // repair left ANCS dead until the app restarted.
+    private const long AutoRepairCooldownMs = 60_000;
+    private long _lastAutoRepairTickMs;
+
+    private bool TryBeginAutoRepair()
+    {
+        long last = Interlocked.Read(ref _lastAutoRepairTickMs);
+        long now = Environment.TickCount64;
+        if (last != 0 && now - last < AutoRepairCooldownMs)
+        {
+            return false;
+        }
+        if (Interlocked.CompareExchange(ref _autoRepairAttempted, 1, 0) != 0)
+        {
+            return false;
+        }
+        Interlocked.Exchange(ref _lastAutoRepairTickMs, now);
+        return true;
+    }
+
     private async Task RunAutoReconnectLoopAsync(CancellationToken ct)
     {
         try
@@ -445,9 +508,14 @@ public sealed class AncsNotificationService : IAsyncDisposable
                     if (!_isConnected)
                     {
                         if ((!string.IsNullOrWhiteSpace(_targetBluetoothMac) || !string.IsNullOrWhiteSpace(_targetDeviceName)) &&
-                            Interlocked.CompareExchange(ref _autoRepairAttempted, 1, 0) == 0)
+                            TryBeginAutoRepair())
                         {
-                            await ReconnectAndRepairIfMissingAsync(ct).ConfigureAwait(false);
+                            bool repaired = await ReconnectAndRepairIfMissingAsync(ct).ConfigureAwait(false);
+                            if (!repaired)
+                            {
+                                // Let the one-shot repair retry after cooldown instead of staying dead forever.
+                                Interlocked.Exchange(ref _autoRepairAttempted, 0);
+                            }
                         }
                         else
                         {
@@ -503,6 +571,15 @@ public sealed class AncsNotificationService : IAsyncDisposable
 
             if (_watchedBleDevices.TryAdd(deviceId, ble))
             {
+                if (_disposed)
+                {
+                    // DisposeAsync's drain loop may have already run; do not leak past disposal.
+                    if (_watchedBleDevices.TryRemove(deviceId, out _))
+                    {
+                        ble.Dispose();
+                    }
+                    return;
+                }
                 ble.ConnectionStatusChanged += OnWatchedBleConnectionStatusChanged;
             }
             else
@@ -662,10 +739,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
         }
         finally
         {
-            if (!_disposed)
-            {
-                try { _pairLock.Release(); } catch (ObjectDisposedException) { }
-            }
+            try { _pairLock.Release(); } catch (ObjectDisposedException) { }
         }
 
         return false;
@@ -1007,14 +1081,25 @@ public sealed class AncsNotificationService : IAsyncDisposable
 
     private async Task DisconnectLockedAsync()
     {
-        await _attachLock.WaitAsync().ConfigureAwait(false);
+        // Bounded wait during shutdown: a stuck GATT attach must not hang Dispose forever.
+        if (_disposed)
+        {
+            if (!await _attachLock.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false))
+            {
+                return;
+            }
+        }
+        else
+        {
+            await _attachLock.WaitAsync().ConfigureAwait(false);
+        }
         try
         {
             await DisconnectInternalAsync().ConfigureAwait(false);
         }
         finally
         {
-            _attachLock.Release();
+            try { _attachLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -1232,10 +1317,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
         }
         finally
         {
-            if (!_disposed)
-            {
-                try { _cpLock.Release(); } catch (ObjectDisposedException) { }
-            }
+            try { _cpLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -1245,10 +1327,18 @@ public sealed class AncsNotificationService : IAsyncDisposable
     {
         if (deleteFiles)
         {
+            // A pending debounced save would otherwise rewrite the pre-clear snapshot 150 ms later.
+            lock (_historySaveSync)
+            {
+                Interlocked.Increment(ref _historyGeneration);
+                _latestHistorySnapshot = null;
+                _historySaveScheduled = false;
+            }
             DeletePersistedHistoryFiles();
         }
         _uidCategories.Clear();
         _uidFlags.Clear();
+        _uidEventIds.Clear();
         _assembler.Reset();
 
         await RunOnUiAsync(() =>
@@ -1490,7 +1580,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
         }
         finally
         {
-            _attachLock.Release();
+            try { _attachLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -1501,7 +1591,9 @@ public sealed class AncsNotificationService : IAsyncDisposable
             return false;
         }
 
-        if (_isConnected && string.Equals(_connectedServiceId, devInfo.Id, StringComparison.OrdinalIgnoreCase))
+        // A second service interface (e.g. another selector match) must never tear down a
+        // healthy live ANCS subscription; only the disconnect paths own cleanup.
+        if (_isConnected)
         {
             return true;
         }
@@ -1545,7 +1637,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
             var access = await svc.RequestAccessAsync();
             if (access != DeviceAccessStatus.Allowed)
             {
-                svc.Dispose();
+                DisposeServiceTree(svc);
                 SetStatus(false, $"Bluetooth ANCS access denied ({access}).");
                 return false;
             }
@@ -1569,7 +1661,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
 
             if (charResult.Status != GattCommunicationStatus.Success)
             {
-                svc.Dispose();
+                DisposeServiceTree(svc);
                 SetStatus(false, $"Paired to {displayName} (ANCS waiting for iPhone wake / BLE range: {charResult.Status}).");
                 return false;
             }
@@ -1579,7 +1671,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
             var controlChar = charResult.Characteristics.FirstOrDefault(c => c.Uuid == AncsGuids.ControlPoint);
             if (notifChar is null || dataChar is null || controlChar is null)
             {
-                svc.Dispose();
+                DisposeServiceTree(svc);
                 SetStatus(false, $"ANCS characteristics incomplete on {displayName}.");
                 return false;
             }
@@ -1591,7 +1683,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
             if (dataCccd.Status != GattCommunicationStatus.Success)
             {
                 dataChar.ValueChanged -= OnDataSourceChanged;
-                svc.Dispose();
+                DisposeServiceTree(svc);
                 SetStatus(false, $"Data Source notify failed on {displayName}: {dataCccd.Status} (ensure 'Share System Notifications' is ON in iPhone Bluetooth settings).");
                 return false;
             }
@@ -1603,7 +1695,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
             {
                 notifChar.ValueChanged -= OnNotificationSourceChanged;
                 dataChar.ValueChanged -= OnDataSourceChanged;
-                svc.Dispose();
+                DisposeServiceTree(svc);
                 SetStatus(false, $"Notification Source notify failed on {displayName}: {notifCccd.Status}");
                 return false;
             }
@@ -1619,6 +1711,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
             _controlChar = controlChar;
             _connectedServiceId = serviceId;
             _consecutiveReconnectMisses = 0;
+            Interlocked.Exchange(ref _autoRepairAttempted, 0);
             _assembler.Reset();
 
             SetStatus(true, $"Listening live BLE ANCS on {displayName}");
@@ -1627,12 +1720,21 @@ public sealed class AncsNotificationService : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            svc.Dispose();
+            DisposeServiceTree(svc);
             CleanupGatt();
             SetStatus(false, $"ANCS attach failed on {displayName}: {ex.Message}");
             LogMessage?.Invoke($"[ANCS] Attach error: {ex.Message}");
             return false;
         }
+    }
+
+    // GattDeviceService.Device is a separate COM handle; disposing only the service leaks it.
+    private static void DisposeServiceTree(GattDeviceService svc)
+    {
+        BluetoothLEDevice? device = null;
+        try { device = svc.Device; } catch { }
+        try { svc.Dispose(); } catch { }
+        try { device?.Dispose(); } catch { }
     }
 
     private void OnBleConnectionStatusChanged(BluetoothLEDevice sender, object args)
@@ -1647,12 +1749,15 @@ public sealed class AncsNotificationService : IAsyncDisposable
             SetStatus(false, $"Waiting for {sender.Name} BLE link to resume...");
             SignalAutoReconnect();
         }
-        else
+        else if (!_isConnected)
         {
             // Force a clean CCCD re-subscribe instead of assuming stale handles still push notifications.
             SetStatus(false, $"BLE link resumed on {sender.Name}; re-subscribing ANCS...");
             SignalAutoReconnect();
         }
+        // A Connected event arriving after a live attach must not flag the working link as down;
+        // forcing reconnect there relied on the reconnect loop to rebuild it, which itself
+        // tears down a healthy ANCS session.
     }
 
     private async void OnNotificationSourceChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
@@ -1671,6 +1776,10 @@ public sealed class AncsNotificationService : IAsyncDisposable
 
             if (ev.EventId == AncsEventId.Removed)
             {
+                // iOS reuses 32-bit UIDs; drop the cached per-UID state so it cannot grow forever.
+                _uidCategories.TryRemove(ev.NotificationUid, out _);
+                _uidFlags.TryRemove(ev.NotificationUid, out _);
+                _uidEventIds.TryRemove(ev.NotificationUid, out _);
                 NotificationDismissed?.Invoke(ev.NotificationUid);
                 RunOnUi(() =>
                 {
@@ -1704,10 +1813,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
             }
             finally
             {
-                if (!_disposed)
-                {
-                    try { _cpLock.Release(); } catch (ObjectDisposedException) { }
-                }
+                try { _cpLock.Release(); } catch (ObjectDisposedException) { }
             }
         }
         catch (OperationCanceledException) when (_disposed || !_isConnected)
@@ -1832,12 +1938,20 @@ public sealed class AncsNotificationService : IAsyncDisposable
             }
 
             DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
-            for (int i = Items.Count - 1; i >= 0; i--)
+            _suppressDayRefresh = true;
+            try
             {
-                if (!AncsRetentionPolicy.IsWithinRetention(Items[i].ReceivedAtUtc, nowUtc) || i >= MaxHistorySafetyCap)
+                for (int i = Items.Count - 1; i >= 0; i--)
                 {
-                    Items.RemoveAt(i);
+                    if (!AncsRetentionPolicy.IsWithinRetention(Items[i].ReceivedAtUtc, nowUtc) || i >= MaxHistorySafetyCap)
+                    {
+                        Items.RemoveAt(i);
+                    }
                 }
+            }
+            finally
+            {
+                _suppressDayRefresh = false;
             }
 
             RebuildDayItems();
@@ -1869,10 +1983,7 @@ public sealed class AncsNotificationService : IAsyncDisposable
                 }
                 finally
                 {
-                    if (!_disposed)
-                    {
-                        try { _cpLock.Release(); } catch (ObjectDisposedException) { }
-                    }
+                    try { _cpLock.Release(); } catch (ObjectDisposedException) { }
                 }
             }
             catch
@@ -1889,13 +2000,14 @@ public sealed class AncsNotificationService : IAsyncDisposable
 
     private void RefreshCollectionItem(NotificationHistoryItem item)
     {
-        int idx = Items.IndexOf(item);
-        if (idx >= 0)
+        // Re-insert only this row (same index) so the ListView re-renders it without clearing
+        // and rebuilding the whole day list for every icon/name/status update.
+        int dayIdx = DayItems.IndexOf(item);
+        if (dayIdx >= 0)
         {
-            Items.RemoveAt(idx);
-            Items.Insert(idx, item);
+            DayItems.RemoveAt(dayIdx);
+            DayItems.Insert(dayIdx, item);
         }
-        RebuildDayItems();
     }
 
     // Loads cached artwork for every persisted row and starts lookups for the rest.
@@ -2001,6 +2113,9 @@ public sealed class AncsNotificationService : IAsyncDisposable
         }
     }
 
+    // Bumped by ClearHistory so an in-flight persist loop cannot resurrect a deleted snapshot.
+    private long _historyGeneration;
+
     private async Task HistoryPersistLoopAsync()
     {
         try
@@ -2009,9 +2124,11 @@ public sealed class AncsNotificationService : IAsyncDisposable
             {
                 await Task.Delay(150).ConfigureAwait(false);
                 List<NotificationHistoryItem>? snapshot;
+                long generation;
                 lock (_historySaveSync)
                 {
                     snapshot = _latestHistorySnapshot;
+                    generation = Volatile.Read(ref _historyGeneration);
                     _latestHistorySnapshot = null;
                     if (snapshot is null)
                     {
@@ -2021,7 +2138,11 @@ public sealed class AncsNotificationService : IAsyncDisposable
                 }
                 lock (_historyFileSync)
                 {
-                    WriteHistorySnapshotLocked(snapshot);
+                    // Skip if the history was cleared while this snapshot was queued.
+                    if (generation == Volatile.Read(ref _historyGeneration))
+                    {
+                        WriteHistorySnapshotLocked(snapshot);
+                    }
                 }
             }
         }
@@ -2147,8 +2268,11 @@ public sealed class AncsNotificationService : IAsyncDisposable
             _bleDevice = null;
         }
         _controlChar = null;
-        _service?.Dispose();
-        _service = null;
+        if (_service is not null)
+        {
+            try { _service.Dispose(); } catch { }
+            _service = null;
+        }
         _connectedServiceId = null;
         _isConnected = false;
     }
@@ -2188,17 +2312,10 @@ public sealed class AncsNotificationService : IAsyncDisposable
         }
         _serviceCts?.Dispose();
         _serviceCts = null;
-        await DisconnectAsync().ConfigureAwait(false);
+        try { await DisconnectAsync().WaitAsync(TimeSpan.FromMilliseconds(800)).ConfigureAwait(false); } catch { }
         try { _reconnectSignal.Dispose(); } catch { }
-        bool cpAcquired = false;
-        try { cpAcquired = await _cpLock.WaitAsync(TimeSpan.FromMilliseconds(400)).ConfigureAwait(false); } catch { }
-        if (cpAcquired) { _cpLock.Release(); _cpLock.Dispose(); }
-        bool attAcquired = false;
-        try { attAcquired = await _attachLock.WaitAsync(TimeSpan.FromMilliseconds(400)).ConfigureAwait(false); } catch { }
-        if (attAcquired) { _attachLock.Release(); _attachLock.Dispose(); }
-        bool pairAcquired = false;
-        try { pairAcquired = await _pairLock.WaitAsync(TimeSpan.FromMilliseconds(400)).ConfigureAwait(false); } catch { }
-        if (pairAcquired) { _pairLock.Release(); _pairLock.Dispose(); }
+        // Semaphores are intentionally not disposed: watcher/GATT handlers may still be waiting
+        // on them during shutdown; disposing would throw ObjectDisposedException in background tasks.
 
         List<NotificationHistoryItem>? pendingSnapshot;
         lock (_historySaveSync)
