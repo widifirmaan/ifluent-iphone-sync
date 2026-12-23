@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="iFluent.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ctrl="using:iFluent.Controls"
+    xmlns:pm="using:iFluent.Pages.Mirroring"
+    xmlns:pn="using:iFluent.Pages.Notifications"
+    xmlns:ps="using:iFluent.Pages.Settings"
+    Title="iPhone Fluent Controller">
+
+    <Grid x:Name="RootGrid" PreviewKeyDown="RootGrid_PreviewKeyDown" PreviewKeyUp="RootGrid_PreviewKeyUp">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="32" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Custom Extended Title Bar (Drag Region) -->
+        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="12,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <FontIcon Glyph="&#xE8EA;" FontSize="15" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                <TextBlock Text="iPhone Fluent" Style="{StaticResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Primary Fluent Navigation Shell -->
+        <NavigationView
+            x:Name="RootNav"
+            Grid.Row="1"
+            IsBackButtonVisible="Collapsed"
+            IsSettingsVisible="True"
+            PaneDisplayMode="LeftCompact"
+            SelectionChanged="RootNav_SelectionChanged">
+            <NavigationView.MenuItems>
+                <NavigationViewItem Content="Mirror &amp; Control" Tag="mirror" Icon="Remote" IsSelected="True" />
+                <NavigationViewItem Content="Notifications" Tag="notifications" Icon="Message" />
+            </NavigationView.MenuItems>
+
+            <Grid x:Name="ContentHost" Padding="0">
+                <pm:MirroringPage x:Name="MirrorPage" />
+                <pn:NotificationsPage x:Name="NotificationsPage" Visibility="Collapsed" />
+                <ps:SettingsPage x:Name="SettingsPage" Visibility="Collapsed" />
+            </Grid>
+        </NavigationView>
+
+        <!-- Window-scoped modal host: visible on every page, not only while Mirror is showing. -->
+        <ctrl:CenterModal
+            x:Name="CenterAlertModal"
+            Grid.Row="1"
+            Visibility="Collapsed"
+            Canvas.ZIndex="100" />
+
+        <!-- Non-blocking status strip for Success/Info feedback; never a modal. -->
+        <InfoBar
+            x:Name="StatusInfoBar"
+            Grid.Row="1"
+            IsOpen="False"
+            IsClosable="True"
+            VerticalAlignment="Bottom"
+            Margin="12"
+            Canvas.ZIndex="90" />
+    </Grid>
+</Window>

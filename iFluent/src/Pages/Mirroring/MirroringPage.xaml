@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="iFluent.Pages.Mirroring.MirroringPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ctrl="using:iFluent.Controls">
+
+    <Grid x:Name="MirrorPage" Padding="4,2,6,6">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Screen Stage -->
+        <Border
+            x:Name="MirrorStageBorder"
+            Grid.Row="0"
+            Background="#FF0D0F14"
+            CornerRadius="12"
+            BorderThickness="1"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+            <Grid x:Name="StageContainer">
+                <SwapChainPanel
+                    x:Name="MirrorSwapChainPanel"
+                    HorizontalAlignment="Stretch"
+                    VerticalAlignment="Stretch"
+                    SizeChanged="MirrorSwapChainPanel_SizeChanged"
+                    CompositionScaleChanged="MirrorSwapChainPanel_CompositionScaleChanged" />
+
+                <Grid
+                    x:Name="TouchOverlay"
+                    Background="Transparent"
+                    IsTabStop="True"
+                    AllowFocusOnInteraction="True"
+                    PointerPressed="TouchOverlay_PointerPressed"
+                    PointerMoved="TouchOverlay_PointerMoved"
+                    PointerReleased="TouchOverlay_PointerReleased"
+                    PointerCanceled="TouchOverlay_PointerCanceled"
+                    PointerCaptureLost="TouchOverlay_PointerCaptureLost"
+                    PointerExited="TouchOverlay_PointerExited"
+                    PointerWheelChanged="TouchOverlay_PointerWheelChanged" />
+
+                <!-- Frosted Privacy Scrim & Lock Notice (Disconnected or iPhone Locked) -->
+                <Border
+                    x:Name="MirrorBlurScrim"
+                    Background="#8A0B0D12"
+                    Visibility="Visible"
+                    IsHitTestVisible="False">
+                    <ctrl:CenterModal
+                        x:Name="LockedPrivacyModal"
+                        Visibility="Collapsed" />
+                </Border>
+
+                <!-- Clipboard Transfer Modal (centered, shared CenterModal) -->
+                <ctrl:CenterModal
+                    x:Name="ClipboardTransferModal"
+                    Visibility="Collapsed"
+                    IsHitTestVisible="False"
+                    Canvas.ZIndex="80" />
+
+                <!-- Disconnected / Provisioning Modal (centered, shared CenterModal) -->
+                <ctrl:CenterModal
+                    x:Name="ConnectionModal" />
+            </Grid>
+        </Border>
+
+        <!-- iPhone icon bar below the phone screen -->
+        <Border
+            x:Name="MirrorBottomBar"
+            Grid.Row="1"
+            Margin="0,4,0,0"
+            Padding="6,4"
+            CornerRadius="10"
+            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            BorderThickness="1"
+            HorizontalAlignment="Stretch">
+            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                <Button x:Name="BtnRotateToggle" Width="44" Height="34" Padding="0" ToolTipService.ToolTip="Rotate landscape / portrait" Click="BtnRotateToggle_Click">
+                    <FontIcon Glyph="&#xE7AD;" FontSize="16" />
+                </Button>
+                <Button x:Name="BtnMuteToggle" Width="44" Height="34" Padding="0" ToolTipService.ToolTip="Mute / unmute iPhone" Click="BtnMuteToggle_Click">
+                    <FontIcon x:Name="MuteIcon" Glyph="&#xE767;" FontSize="16" />
+                </Button>
+                <Button x:Name="BtnHomeBar" Width="44" Height="34" Padding="0" ToolTipService.ToolTip="Home" Click="BtnHome_Click">
+                    <FontIcon Glyph="&#xE80F;" FontSize="16" />
+                </Button>
+                <Button x:Name="BtnScreenshot" Width="44" Height="34" Padding="0" ToolTipService.ToolTip="Screenshot (save to iPhone Photos and PC Pictures\IphoneFluent)" Click="BtnScreenshot_Click">
+                    <FontIcon Glyph="&#xE722;" FontSize="16" />
+                </Button>
+                <Button x:Name="BtnLockToggle" Width="44" Height="34" Padding="0" ToolTipService.ToolTip="Lock / unlock screen" Click="BtnLockToggle_Click">
+                    <FontIcon x:Name="LockIcon" Glyph="&#xE72E;" FontSize="16" />
+                </Button>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>
