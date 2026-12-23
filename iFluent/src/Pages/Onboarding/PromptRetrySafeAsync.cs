@@ -10,7 +10,7 @@ namespace iFluent.Pages.Onboarding;
 public partial class OnboardingController
 {
     private Task<bool> PromptRetrySafeAsync(string title, string message, CancellationToken ct) =>
-        _prompts is null || ct.IsCancellationRequested || _activeUsbDeviceId is null
+        ct.IsCancellationRequested || _activeUsbDeviceId is null
             ? Task.FromResult(false)
             : _prompts.PromptActionRetryAsync(title, message, ct);
 }

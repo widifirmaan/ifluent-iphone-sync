@@ -11,7 +11,7 @@ public partial class OnboardingController
 {
     private readonly AppController _app;
     private readonly object _sync = new();
-    private OnboardingPrompts? _prompts;
+    private readonly OnboardingPrompts _prompts;
     private CancellationTokenSource? _flowCts;
     private Task? _flowTask;
     private uint? _activeUsbDeviceId;
@@ -19,9 +19,10 @@ public partial class OnboardingController
     private bool _usbReadyForUnplugWifi;
     private bool _usbDeclinedOnCurrentPlug;
 
-    public OnboardingController(AppController app)
+    public OnboardingController(AppController app, OnboardingPrompts prompts)
     {
         Trace.Step("src/Pages/Onboarding/OnboardingController.cs:23", "enter method");
         _app = app;
+        _prompts = prompts;
     }
 }

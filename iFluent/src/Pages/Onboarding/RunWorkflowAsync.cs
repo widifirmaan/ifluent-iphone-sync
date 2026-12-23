@@ -48,7 +48,7 @@ public partial class OnboardingController
             // disabled until the user taps Trust on the iPhone.
             var trustFlow = new PairingFlow(_app.Vault);
             Task<bool> trustTask = trustFlow.EnsureUsbTrustAsync(initialUsbDeviceId, udid, flowToken);
-            bool confirmed = _prompts is null || await _prompts.ConfirmResetAsync(udid, trustTask, flowToken).ConfigureAwait(false);
+            bool confirmed = await _prompts.ConfirmResetAsync(udid, trustTask, flowToken).ConfigureAwait(false);
             if (!confirmed)
             {
                 Trace.Step("src/Pages/Onboarding/RunWorkflowAsync.cs:46", "enter if");
@@ -75,15 +75,13 @@ public partial class OnboardingController
 
             // Step 2: Auto-Unlock PIN entry.
             _app.Mirror.SetExternalStatus(ConnectionPhase.WaitingForPinSetup, "Enter iPhone passcode for Wi-Fi auto-unlock...", 92);
-            (string? pin, bool noPin) = _prompts is not null
-                ? await _prompts.PromptPinAsync(udid, deviceName, flowToken).ConfigureAwait(false)
-                : (null, true);
+            (string? pin, bool noPin) = await _prompts.PromptPinAsync(udid, deviceName, flowToken).ConfigureAwait(false);
             _app.Vault.SaveDevicePin(udid, pin, noPin);
             _app.RefreshSavedDevices();
 
             // Step 3: Optional Tailscale toggle (only when Windows is logged in to Tailscale).
             TailscaleStatusSnapshot tsSnap = await _app.RefreshTailscaleAsync().ConfigureAwait(false);
-            if (tsSnap.IsLoggedIn && !flowToken.IsCancellationRequested && _prompts is not null)
+            if (tsSnap.IsLoggedIn && !flowToken.IsCancellationRequested)
             {
                 Trace.Step("src/Pages/Onboarding/RunWorkflowAsync.cs:163", "enter if");
                 _app.Mirror.SetExternalStatus(ConnectionPhase.ProvisioningWifiAndDdi, "Configure Tailscale access...", 94);

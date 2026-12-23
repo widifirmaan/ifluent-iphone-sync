@@ -58,7 +58,14 @@ public sealed partial class MainWindow : Window
 
         try { AppWindow.Resize(new SizeInt32(1240, 860)); } catch { }
 
-        Controller = new AppController(DispatcherQueue);
+        Controller = new AppController(DispatcherQueue, new OnboardingPrompts(
+            ConfirmResetAsync: (udid, trustTask, ct) => ShowSerializedDialogAsync(
+                () => OnboardingDialogs.ShowResetConfirmationAsync(Content.XamlRoot, udid, trustTask, ct), ct),
+            PromptPinAsync: PromptPinDialogAsync,
+            PromptTailscaleAsync: (snap, ct) => ShowSerializedDialogAsync(
+                () => OnboardingDialogs.ShowTailscaleSetupAsync(Content.XamlRoot, snap, ct), ct),
+            PromptActionRetryAsync: (title, msg, ct) => ShowSerializedDialogAsync(
+                () => OnboardingDialogs.ShowSetupActionRetryAsync(Content.XamlRoot, title, msg, ct), ct)));
         App.RegisterController(Controller);
 
         MirrorPage.App = Controller;
@@ -89,14 +96,6 @@ public sealed partial class MainWindow : Window
         {
             try { AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "app.ico")); } catch { }
             AnchorWindowRightFullHeight();
-            Controller.Onboarding.SetPrompts(new OnboardingPrompts(
-                ConfirmResetAsync: (udid, trustTask, ct) => ShowSerializedDialogAsync(
-                    () => OnboardingDialogs.ShowResetConfirmationAsync(Content.XamlRoot, udid, trustTask, ct), ct),
-                PromptPinAsync: PromptPinDialogAsync,
-                PromptTailscaleAsync: (snap, ct) => ShowSerializedDialogAsync(
-                    () => OnboardingDialogs.ShowTailscaleSetupAsync(Content.XamlRoot, snap, ct), ct),
-                PromptActionRetryAsync: (title, msg, ct) => ShowSerializedDialogAsync(
-                    () => OnboardingDialogs.ShowSetupActionRetryAsync(Content.XamlRoot, title, msg, ct), ct)));
             _ = Controller.StartAsync();
             RefreshShellUi();
         };

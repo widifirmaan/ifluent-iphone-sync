@@ -31,7 +31,10 @@ public partial class AppController
         try
         {
             using var postCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(900));
-            await Task.WhenAny(_usbWatcherTask, Task.Delay(200, postCts.Token)).ConfigureAwait(false);
+            if (_usbWatcherTask is not null)
+            {
+                await Task.WhenAny(_usbWatcherTask, Task.Delay(200, postCts.Token)).ConfigureAwait(false);
+            }
             await Task.WhenAny(Notifications.DisposeAsync().AsTask(), Task.Delay(350, postCts.Token)).ConfigureAwait(false);
         }
         catch

@@ -14,6 +14,7 @@ public partial class AppController
     {
         _log.StartSession();
         _winNotifier.EnsureRegistered();
+        _usbWatcherTask = Task.Run(() => RunUsbLoopAsync(_lifetimeCts.Token));
         _ = Notifications.StartAsync();
         RefreshSavedDevices();
         _ = RefreshTailscaleSafeAsync();

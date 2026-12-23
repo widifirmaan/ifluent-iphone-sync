@@ -18,13 +18,13 @@ public sealed partial class AppController : IAsyncDisposable
     private readonly WindowsNotificationForwarder _winNotifier = new();
     private readonly BluetoothPairing _bluetooth;
     private readonly CancellationTokenSource _lifetimeCts = new();
-    private readonly Task _usbWatcherTask;
+    private Task? _usbWatcherTask;
 
     private volatile TailscaleStatusSnapshot? _tailscaleStatus;
     private volatile bool _isShuttingDown;
     private int _disposed;
 
-    public AppController(DispatcherQueue ui)
+    public AppController(DispatcherQueue ui, Pages.Onboarding.OnboardingPrompts prompts)
     {
         _ui = ui;
         _log = new AppLog(ui, Path.Combine(LocalAppDataRoot, "session.log"));
@@ -42,15 +42,13 @@ public sealed partial class AppController : IAsyncDisposable
             Notifications.TargetBluetoothMac, Notifications.TargetDeviceName, ct);
 
         Mirror = new Pages.Mirroring.MirroringController(this);
-        Onboarding = new Pages.Onboarding.OnboardingController(this);
+        Onboarding = new Pages.Onboarding.OnboardingController(this, prompts);
 
         Notifications.StatusChanged += RaiseStateChanged;
         Notifications.LogMessage += Log;
         Notifications.NewRealtimeNotificationReceived += OnRealtimeNotificationReceived;
         Notifications.NotificationDismissed += uid => _winNotifier.DismissToast(uid);
         NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
-
-        _usbWatcherTask = Task.Run(() => RunUsbLoopAsync(_lifetimeCts.Token));
     }
 
     public static string LocalAppDataRoot => AppData.Root;
